@@ -270,7 +270,7 @@ class HyperParameters:
         params = self.to_dict()
         with open(filepath, 'w', encoding='utf-8') as f:
             f.write('=' * 70 + '\n')
-            f.write('PhyLSTM3 Hyper-Parameters\n')
+            f.write('MS-PhyLSTM Hyper-Parameters\n')
             f.write('=' * 70 + '\n\n')
             f.write(f'Generated at (UTC+8): {now}\n\n')
 

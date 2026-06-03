@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader
 
 from losses.famo import FAMOBalancer
 from losses.physics_loss import EnhancedPhysicsLoss
-from models.phylstm3 import PhyLSTM3
+from models.ms_phylstm import MSPhyLSTM
 
 
 def sync_cuda_if_needed(device: str) -> None:
@@ -15,12 +15,12 @@ def sync_cuda_if_needed(device: str) -> None:
         torch.cuda.synchronize()
 
 
-class PhyLSTM3Trainer:
+class MSPhyLSTMTrainer:
     """Own the train/validate loops and gradient diagnostics for one model."""
 
     def __init__(
         self,
-        model: PhyLSTM3,
+        model: MSPhyLSTM,
         loss_fn: EnhancedPhysicsLoss,
         device: str = 'cuda' if torch.cuda.is_available() else 'cpu',
         famo: Optional[FAMOBalancer] = None,
@@ -35,17 +35,14 @@ class PhyLSTM3Trainer:
     def _build_grad_module_map(self) -> Dict[str, list[torch.nn.Module]]:
         """Map log keys to submodules whose gradient norms should be tracked."""
 
-        branch_b = getattr(self.model, 'branch_b', None)
         module_map: Dict[str, list[torch.nn.Module]] = {}
-        if branch_b is None:
-            return module_map
 
         for key, modules in [
-            ('grad_event_encoder', [getattr(branch_b, 'event_encoder', None)]),
-            ('grad_trunk_lstm', [getattr(branch_b, 'trunk_lstm', None)]),
-            ('grad_response_branch', [getattr(branch_b, 'response_branch', None)]),
-            ('grad_integration_pathway', [getattr(branch_b, 'integration_pathway', None)]),
-            ('grad_cross_branch_refinement', [getattr(branch_b, 'cross_branch_refinements', None)]),
+            ('grad_event_encoder', [getattr(self.model, 'event_encoder', None)]),
+            ('grad_trunk_lstm', [getattr(self.model, 'trunk_lstm', None)]),
+            ('grad_response_branch', [getattr(self.model, 'response_branch', None)]),
+            ('grad_integration_pathway', [getattr(self.model, 'integration_pathway', None)]),
+            ('grad_cross_branch_refinement', [getattr(self.model, 'cross_branch_refinements', None)]),
         ]:
             valid_modules = [module for module in modules if module is not None]
             if valid_modules:

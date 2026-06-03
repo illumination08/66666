@@ -457,8 +457,8 @@ class VectorIntegrationPathway(nn.Module):
             return torch.sigmoid(self.raw_alpha).item()
 
 
-class StructuredCorrectionBranch(nn.Module):
-    """Main Branch-B model: event encoder, shared trunk, dual response heads, integration."""
+class MSPhyLSTM(nn.Module):
+    """Multi-scale PhyLSTM model with event encoding, shared trunk, and dual response heads."""
 
     def __init__(
         self,

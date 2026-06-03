@@ -1,8 +1,6 @@
-from models.branch_b import EventEncoder, StructuredCorrectionBranch
-from models.phylstm3 import PhyLSTM3
+from models.ms_phylstm import EventEncoder, MSPhyLSTM
 
 __all__ = [
-    'PhyLSTM3',
     'EventEncoder',
-    'StructuredCorrectionBranch',
+    'MSPhyLSTM',
 ]
