@@ -1,0 +1,47 @@
+# Default to tracking only source code and configuration.
+*
+!*/
+
+# Python and MATLAB source.
+!*.py
+!*.m
+
+# Project and dependency configuration.
+!.gitignore
+!.gitattributes
+!*.json
+!*.toml
+!*.yaml
+!*.yml
+!*.ini
+!*.cfg
+!*.conf
+!requirements*.txt
+!environment*.yml
+!setup.cfg
+!setup.py
+
+# Runtime caches.
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Large/generated project artifacts.
+figures/
+data1/*.mat
+*.mat
+*.pth
+*.pt
+*.ckpt
+*.pkl
+*.joblib
+
+# Common local environments.
+.venv/
+venv/
+env/
+.env
+
+# Editor/IDE state.
+.idea/
+.vscode/
