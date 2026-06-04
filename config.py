@@ -35,25 +35,16 @@ class HyperParameters:
         self.event_transformer_ff_dim = 128
         self.event_conv_hidden_dim = 32
 
-        # Dual displacement/velocity response model.
+        # Displacement response model.
         self.lstm_hidden_size = 128
-        self.lstm_num_layers = 1
-        self.velocity_project_dim = 96
-        self.displacement_project_dim = 96
-        self.context_residual_init_scale = 0.5
-        self.velocity_conv_kernel_size = 3
-        self.velocity_hidden_dim = 96
-        self.velocity_num_layers = 1
-        self.velocity_decoder_hidden_dim = 64
-        self.displacement_conv_kernel_size = 7
-        self.displacement_hidden_dim = 96
-        self.displacement_num_layers = 1
-        self.displacement_decoder_hidden_dim = 32
-        self.use_integration_pathway = True
-        self.integration_method = 'demean_simpson'
-        self.integration_hidden_dim = 64
-        self.integration_num_layers = 1
-        self.integration_init_alpha = -0.986950
+        self.lstm_num_layers = 2
+        self.response_ffn_hidden_dim = 128
+
+        self.use_segmented_prediction = True
+        self.segment_window_len = 512
+        self.segment_stride = 512
+        self.segment_state_mode = 'carry_detached'
+        
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
 
@@ -61,27 +52,16 @@ class HyperParameters:
         self.train_batch_size = 10
         self.val_batch_size = 48
         self.test_batch_size = 50
-        self.loader_num_workers = 4
+        self.loader_num_workers = 2
         self.loader_persistent_workers = True
 
         # Loss terms and task balancing.
         self.loss_inter_u_weight = 1.0
-        self.loss_inter_v_weight = 1.0
-        self.loss_inter_u_base_weight = 0.05
-        self.loss_u_to_v_consistency_weight = 1.0
-        self.diff_kernel_size = 5
-        self.diff_learnable = False
         self.enable_freq_loss = True
-        self.loss_freq_inter_u_weight = 4
-        self.loss_freq_inter_v_weight = 4
+        self.loss_freq_inter_u_weight = 5.0
         self.freq_loss_type = 'MAE'
         self.freq_spectrum_type = 'complex'
-        self.hard_cluster_loss_weight = 1.3
-        self.use_famo = True
-        self.famo_temperature = 3.0
-        self.famo_momentum = 0.7
-        self.famo_warmup_epochs = 5
-        self.famo_min_weight = 0.08
+        self.hard_cluster_loss_weight = 1.2
 
         # Optimizer and scheduler.
         self.learning_rate = 1e-3
@@ -89,7 +69,7 @@ class HyperParameters:
         self.scheduler_patience = 30
 
         # Training loop and evaluation diagnostics.
-        self.num_epochs = 500
+        self.num_epochs = 600
         self.random_seed = 42
         self.log_interval_epochs = 10
         self.enable_model_diagnostics = True
@@ -125,22 +105,11 @@ class HyperParameters:
             'event_conv_hidden_dim': self.event_conv_hidden_dim,
             'lstm_hidden_size': self.lstm_hidden_size,
             'lstm_num_layers': self.lstm_num_layers,
-            'velocity_project_dim': self.velocity_project_dim,
-            'displacement_project_dim': self.displacement_project_dim,
-            'context_residual_init_scale': self.context_residual_init_scale,
-            'velocity_conv_kernel_size': self.velocity_conv_kernel_size,
-            'velocity_hidden_dim': self.velocity_hidden_dim,
-            'velocity_num_layers': self.velocity_num_layers,
-            'velocity_decoder_hidden_dim': self.velocity_decoder_hidden_dim,
-            'displacement_conv_kernel_size': self.displacement_conv_kernel_size,
-            'displacement_hidden_dim': self.displacement_hidden_dim,
-            'displacement_num_layers': self.displacement_num_layers,
-            'displacement_decoder_hidden_dim': self.displacement_decoder_hidden_dim,
-            'use_integration_pathway': self.use_integration_pathway,
-            'integration_method': self.integration_method,
-            'integration_hidden_dim': self.integration_hidden_dim,
-            'integration_num_layers': self.integration_num_layers,
-            'integration_init_alpha': self.integration_init_alpha,
+            'response_ffn_hidden_dim': self.response_ffn_hidden_dim,
+            'use_segmented_prediction': self.use_segmented_prediction,
+            'segment_window_len': self.segment_window_len,
+            'segment_stride': self.segment_stride,
+            'segment_state_mode': self.segment_state_mode,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
@@ -149,22 +118,11 @@ class HyperParameters:
             'loader_num_workers': self.loader_num_workers,
             'loader_persistent_workers': self.loader_persistent_workers,
             'loss_inter_u_weight': self.loss_inter_u_weight,
-            'loss_inter_v_weight': self.loss_inter_v_weight,
-            'loss_inter_u_base_weight': self.loss_inter_u_base_weight,
-            'loss_u_to_v_consistency_weight': self.loss_u_to_v_consistency_weight,
-            'diff_kernel_size': self.diff_kernel_size,
-            'diff_learnable': self.diff_learnable,
             'enable_freq_loss': self.enable_freq_loss,
             'loss_freq_inter_u_weight': self.loss_freq_inter_u_weight,
-            'loss_freq_inter_v_weight': self.loss_freq_inter_v_weight,
             'freq_loss_type': self.freq_loss_type,
             'freq_spectrum_type': self.freq_spectrum_type,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
-            'use_famo': self.use_famo,
-            'famo_temperature': self.famo_temperature,
-            'famo_momentum': self.famo_momentum,
-            'famo_warmup_epochs': self.famo_warmup_epochs,
-            'famo_min_weight': self.famo_min_weight,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
             'scheduler_patience': self.scheduler_patience,
@@ -210,25 +168,14 @@ class HyperParameters:
                 'event_transformer_ff_dim',
                 'event_conv_hidden_dim',
             ]),
-            ('Dual Branch Model', [
+            ('Displacement Model', [
                 'lstm_hidden_size',
                 'lstm_num_layers',
-                'velocity_project_dim',
-                'displacement_project_dim',
-                'context_residual_init_scale',
-                'velocity_conv_kernel_size',
-                'velocity_hidden_dim',
-                'velocity_num_layers',
-                'velocity_decoder_hidden_dim',
-                'displacement_conv_kernel_size',
-                'displacement_hidden_dim',
-                'displacement_num_layers',
-                'displacement_decoder_hidden_dim',
-                'use_integration_pathway',
-                'integration_method',
-                'integration_hidden_dim',
-                'integration_num_layers',
-                'integration_init_alpha',
+                'response_ffn_hidden_dim',
+                'use_segmented_prediction',
+                'segment_window_len',
+                'segment_stride',
+                'segment_state_mode',
                 'model_dropout',
                 'model_activation',
             ]),
@@ -241,22 +188,11 @@ class HyperParameters:
             ]),
             ('Loss', [
                 'loss_inter_u_weight',
-                'loss_inter_v_weight',
-                'loss_inter_u_base_weight',
-                'loss_u_to_v_consistency_weight',
-                'diff_kernel_size',
-                'diff_learnable',
                 'enable_freq_loss',
                 'loss_freq_inter_u_weight',
-                'loss_freq_inter_v_weight',
                 'freq_loss_type',
                 'freq_spectrum_type',
                 'hard_cluster_loss_weight',
-                'use_famo',
-                'famo_temperature',
-                'famo_momentum',
-                'famo_warmup_epochs',
-                'famo_min_weight',
             ]),
             ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),
             ('Training', [

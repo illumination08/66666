@@ -15,7 +15,6 @@ class MRFDataset(Dataset):
         self,
         ag: np.ndarray,
         inter_u: np.ndarray,
-        inter_v: np.ndarray,
         sample_weight: Optional[np.ndarray] = None,
         physics_state: Optional[np.ndarray] = None,
     ):
@@ -23,7 +22,6 @@ class MRFDataset(Dataset):
         if self.ag.dim() == 2:
             self.ag = self.ag.unsqueeze(-1)
         self.inter_u = torch.tensor(inter_u, dtype=torch.float32)
-        self.inter_v = torch.tensor(inter_v, dtype=torch.float32)
         self.physics_state = None
         if physics_state is not None:
             self.physics_state = torch.tensor(physics_state, dtype=torch.float32)
@@ -38,7 +36,6 @@ class MRFDataset(Dataset):
         item = {
             'ag': self.ag[idx],
             'inter_u': self.inter_u[idx],
-            'inter_v': self.inter_v[idx],
             'sample_weight': self.sample_weight[idx],
         }
         if self.physics_state is not None:
@@ -58,7 +55,6 @@ def build_input_normalizer(
     return {
         'input_scale': np.float64(input_scale),
         'target_scale': np.ones(1, dtype=np.float64),
-        'velocity_scale': np.ones(1, dtype=np.float64),
         'percentile': float(percentile),
     }
 
@@ -78,7 +74,6 @@ def load_mrf_data(filepath: str) -> Dict:
     mat = mat73.loadmat(filepath)
     X = mat['input_tf'].astype(np.float64)
     Y = mat['target_tf'].astype(np.float64)
-    V = mat['target_vel_tf'].astype(np.float64)
     physics_state = mat.get('physics_state_tf')
     if physics_state is not None:
         physics_state = physics_state.astype(np.float64)
@@ -101,7 +96,6 @@ def load_mrf_data(filepath: str) -> Dict:
     data = {
         'X': X,
         'Y': Y,
-        'V': V,
         'train_idx': train_idx,
         'val_idx': val_idx,
         'test_idx': test_idx,

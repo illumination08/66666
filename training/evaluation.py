@@ -33,16 +33,6 @@ def _compute_per_story_corr(true_value: np.ndarray, pred_value: np.ndarray) -> n
     return corr
 
 
-def _compute_per_story_r2(true_value: np.ndarray, pred_value: np.ndarray) -> np.ndarray:
-    """Compute per-sample, per-story R2 along the time axis."""
-
-    residual = np.sum((pred_value - true_value) ** 2, axis=1)
-    centered = true_value - np.mean(true_value, axis=1, keepdims=True)
-    total = np.sum(centered ** 2, axis=1)
-    total = np.maximum(total, 1e-12)
-    return 1.0 - residual / total
-
-
 def _append_diag_array(store: Dict[str, list[np.ndarray]], key: str, value: torch.Tensor) -> None:
     """Append one diagnostics tensor batch to a numpy-backed store."""
 
@@ -62,16 +52,9 @@ def _collect_batch_model_diagnostics(
 ) -> None:
     """Collect model-internal feature magnitudes for diagnostics exports."""
 
-    event_feature = outputs['event_feature']
-    shared_h = outputs['shared_h']
-    floor_feature = outputs['floor_feature']
-
-    _append_diag_array(store, 'event_feature_rms', _rms_reduce(event_feature).unsqueeze(-1))
-    _append_diag_array(store, 'shared_h_rms', _rms_reduce(shared_h).unsqueeze(-1))
-    _append_diag_array(store, 'floor_feature_rms', _rms_reduce(floor_feature).unsqueeze(-1))
-    if 'inter_u_base' in outputs:
-        _append_diag_array(store, 'inter_u_base', outputs['inter_u_base'])
-        _append_diag_array(store, 'inter_u_base_rms', _rms_reduce(outputs['inter_u_base']).unsqueeze(-1))
+    for key in ['event_feature', 'lstm_input', 'lstm_output']:
+        if key in outputs:
+            _append_diag_array(store, f'{key}_rms', _rms_reduce(outputs[key]).unsqueeze(-1))
 
 
 def evaluate_predictions(
@@ -79,17 +62,13 @@ def evaluate_predictions(
     test_loader,
     device,
     target_scale: Optional[np.ndarray] = None,
-    velocity_scale: Optional[np.ndarray] = None,
     diagnostics_enabled: bool = False,
 ):
-    """Run inference and return predictions, correlations, and optional diagnostics."""
+    """Run inference and return displacement predictions, correlations, and diagnostics."""
 
     model.eval()
     all_u_true = []
     all_u_pred = []
-    all_v_true = []
-    all_v_pred = []
-    all_u_base = []
     model_diag_store: Dict[str, list[np.ndarray]] = {}
 
     with torch.inference_mode():
@@ -105,58 +84,31 @@ def evaluate_predictions(
             )
             all_u_true.append(batch['inter_u'].cpu().numpy())
             all_u_pred.append(outputs['inter_u'].cpu().numpy())
-            all_v_true.append(batch['inter_v'].cpu().numpy())
-            all_v_pred.append(outputs['inter_v'].cpu().numpy())
-            all_u_base.append(outputs['inter_u_base'].cpu().numpy())
 
-            if diagnostics_enabled and 'event_feature' in outputs:
+            if diagnostics_enabled:
                 _collect_batch_model_diagnostics(outputs, model_diag_store)
 
     inter_u_true = np.concatenate(all_u_true, axis=0)
     inter_u_pred = np.concatenate(all_u_pred, axis=0)
-    inter_v_true = np.concatenate(all_v_true, axis=0)
-    inter_v_pred = np.concatenate(all_v_pred, axis=0)
-    inter_u_base = np.concatenate(all_u_base, axis=0)
 
     if target_scale is not None:
         scale = np.asarray(target_scale, dtype=np.float64).reshape(1, 1, -1)
         inter_u_true = inter_u_true * scale
         inter_u_pred = inter_u_pred * scale
-        inter_u_base = inter_u_base * scale
-    if velocity_scale is not None:
-        scale = np.asarray(velocity_scale, dtype=np.float64).reshape(1, 1, -1)
-        inter_v_true = inter_v_true * scale
-        inter_v_pred = inter_v_pred * scale
 
     u_per_story_corr = _compute_per_story_corr(inter_u_true, inter_u_pred)
-    v_per_story_corr = _compute_per_story_corr(inter_v_true, inter_v_pred)
 
     results = {
         'inter_u_true': inter_u_true,
         'inter_u_pred': inter_u_pred,
-        'inter_v_true': inter_v_true,
-        'inter_v_pred': inter_v_pred,
-        'inter_u_base': inter_u_base,
         'inter_u_correlations': u_per_story_corr.mean(axis=1),
         'inter_u_corr_per_story': u_per_story_corr,
-        'inter_v_correlations': v_per_story_corr.mean(axis=1),
-        'inter_v_corr_per_story': v_per_story_corr,
     }
 
     if model_diag_store:
-        model_diagnostics = {
+        results['model_diagnostics'] = {
             key: np.concatenate(value, axis=0) for key, value in model_diag_store.items()
         }
-        model_diagnostics['inter_u_base_corr_per_story'] = _compute_per_story_corr(
-            inter_u_true,
-            inter_u_base,
-        )
-        model_diagnostics['inter_u_base_r2_per_story'] = _compute_per_story_r2(
-            inter_u_true,
-            inter_u_base,
-        )
-        results['model_diagnostics'] = model_diagnostics
-
     return results
 
 
@@ -166,14 +118,9 @@ def summarize_model_diagnostics(results: Dict) -> Dict[str, float]:
     diagnostics = results.get('model_diagnostics')
     if not diagnostics:
         return {}
-
     return {
-        'event_feature_rms_mean': float(np.mean(diagnostics['event_feature_rms'])),
-        'shared_h_rms_mean': float(np.mean(diagnostics['shared_h_rms'])),
-        'floor_feature_rms_mean': float(np.mean(diagnostics['floor_feature_rms'])),
-        'inter_u_base_rms_mean': float(np.mean(diagnostics['inter_u_base_rms'])),
-        'inter_u_base_corr_mean': float(np.mean(diagnostics['inter_u_base_corr_per_story'])),
-        'inter_u_base_r2_mean': float(np.mean(diagnostics['inter_u_base_r2_per_story'])),
+        f'{key}_mean': float(np.mean(value))
+        for key, value in diagnostics.items()
     }
 
 
@@ -197,45 +144,17 @@ def save_model_diagnostics_csv(results: Dict, test_global_indices: np.ndarray, s
     if not diagnostics:
         return
 
-    n_samples = len(test_global_indices)
-    n_story = diagnostics['inter_u_base_corr_per_story'].shape[1]
-    fieldnames = [
-        'test_local_idx',
-        'global_idx',
-        'event_feature_rms',
-        'shared_h_rms',
-        'floor_feature_rms',
-        'inter_u_base_rms',
-        'inter_u_base_corr_mean',
-        'inter_u_base_r2_mean',
-    ]
-    for story_idx in range(n_story):
-        fieldnames.extend([
-            f'story{story_idx + 1}_inter_u_base_corr',
-            f'story{story_idx + 1}_inter_u_base_r2',
-        ])
-
+    fieldnames = ['test_local_idx', 'global_idx', *diagnostics.keys()]
     with open(save_path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        for sample_idx in range(n_samples):
+        for sample_idx, global_idx in enumerate(test_global_indices):
             row = {
                 'test_local_idx': sample_idx,
-                'global_idx': int(test_global_indices[sample_idx]),
-                'event_feature_rms': float(diagnostics['event_feature_rms'][sample_idx, 0]),
-                'shared_h_rms': float(diagnostics['shared_h_rms'][sample_idx, 0]),
-                'floor_feature_rms': float(diagnostics['floor_feature_rms'][sample_idx, 0]),
-                'inter_u_base_rms': float(diagnostics['inter_u_base_rms'][sample_idx, 0]),
-                'inter_u_base_corr_mean': float(np.mean(diagnostics['inter_u_base_corr_per_story'][sample_idx])),
-                'inter_u_base_r2_mean': float(np.mean(diagnostics['inter_u_base_r2_per_story'][sample_idx])),
+                'global_idx': int(global_idx),
             }
-            for story_idx in range(n_story):
-                row[f'story{story_idx + 1}_inter_u_base_corr'] = float(
-                    diagnostics['inter_u_base_corr_per_story'][sample_idx, story_idx]
-                )
-                row[f'story{story_idx + 1}_inter_u_base_r2'] = float(
-                    diagnostics['inter_u_base_r2_per_story'][sample_idx, story_idx]
-                )
+            for key, value in diagnostics.items():
+                row[key] = float(np.asarray(value)[sample_idx, 0])
             writer.writerow(row)
 
 
@@ -245,23 +164,13 @@ def build_sample_diagnostics(
     test_global_indices: np.ndarray,
     cluster_ids: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
-    """Build per-test-sample metrics used for ranking hard and easy cases."""
+    """Build per-test-sample displacement metrics used for ranking cases."""
 
     n_samples = len(test_global_indices)
     u_per_story_corr = results['inter_u_corr_per_story']
     u_per_story_r2 = all_metrics['inter_u_r2_per_story']
-    v_per_story_corr = results.get('inter_v_corr_per_story')
-    v_per_story_r2 = all_metrics.get('inter_v_r2_per_story')
     if cluster_ids is None:
         cluster_ids = np.full(n_samples, -1, dtype=np.int64)
-
-    if 'inter_v_composite' in all_metrics:
-        composite = 0.5 * (
-            np.asarray(all_metrics['inter_u_composite'], dtype=np.float64) +
-            np.asarray(all_metrics['inter_v_composite'], dtype=np.float64)
-        )
-    else:
-        composite = np.asarray(all_metrics['inter_u_composite'], dtype=np.float64)
 
     return {
         'test_local_idx': np.arange(n_samples, dtype=np.int64),
@@ -271,17 +180,12 @@ def build_sample_diagnostics(
         'r2': all_metrics['inter_u_r2'],
         'rmse': all_metrics['inter_u_rmse'],
         'peak_error': all_metrics['inter_u_peak_error'],
-        'composite': composite,
+        'composite': all_metrics['inter_u_composite'],
         'u_corr': results['inter_u_correlations'],
         'u_r2': all_metrics['inter_u_r2'],
         'u_rmse': all_metrics['inter_u_rmse'],
         'u_peak_error': all_metrics['inter_u_peak_error'],
         'u_composite': all_metrics['inter_u_composite'],
-        'v_corr': results.get('inter_v_correlations', np.full(n_samples, np.nan)),
-        'v_r2': all_metrics.get('inter_v_r2', np.full(n_samples, np.nan)),
-        'v_rmse': all_metrics.get('inter_v_rmse', np.full(n_samples, np.nan)),
-        'v_peak_error': all_metrics.get('inter_v_peak_error', np.full(n_samples, np.nan)),
-        'v_composite': all_metrics.get('inter_v_composite', np.full(n_samples, np.nan)),
         'min_story_corr': np.min(u_per_story_corr, axis=1),
         'min_story_r2': np.min(u_per_story_r2, axis=1),
         'story1_corr': u_per_story_corr[:, 0],
@@ -290,8 +194,6 @@ def build_sample_diagnostics(
         'story1_r2': u_per_story_r2[:, 0],
         'story2_r2': u_per_story_r2[:, 1],
         'story3_r2': u_per_story_r2[:, 2],
-        'v_min_story_corr': np.min(v_per_story_corr, axis=1) if v_per_story_corr is not None else np.full(n_samples, np.nan),
-        'v_min_story_r2': np.min(v_per_story_r2, axis=1) if v_per_story_r2 is not None else np.full(n_samples, np.nan),
     }
 
 
@@ -300,7 +202,7 @@ def compute_tail_diagnostics(
     hard_k: int = 10,
     candidate_mask: Optional[np.ndarray] = None,
 ) -> Dict[str, float]:
-    """Summarize lower-tail quality over the candidate sample set."""
+    """Summarize lower-tail displacement quality over the candidate sample set."""
 
     composite = np.asarray(sample_diagnostics['composite'], dtype=np.float64)
     if candidate_mask is None:
@@ -364,14 +266,9 @@ def build_p0_metric_groups(
 
     global_indices = np.asarray(global_indices, dtype=np.int64)
     anomaly_indices = np.asarray(anomaly_global_indices, dtype=np.int64)
-    if anomaly_indices.size == 0:
-        anomaly_mask = np.zeros(len(global_indices), dtype=bool)
-    else:
-        anomaly_mask = np.isin(global_indices, anomaly_indices)
-    main_mask = ~anomaly_mask
-
+    anomaly_mask = np.isin(global_indices, anomaly_indices) if anomaly_indices.size > 0 else np.zeros(len(global_indices), dtype=bool)
     return {
-        'main': _slice_metric_dict(all_metrics, main_mask),
+        'main': _slice_metric_dict(all_metrics, ~anomaly_mask),
         'anomaly': _slice_metric_dict(all_metrics, anomaly_mask),
         'full': all_metrics,
     }
@@ -415,23 +312,10 @@ def summarize_metric_group(metrics: Dict[str, np.ndarray]) -> Dict[str, float]:
         'inter_u_peak_error',
         'inter_u_spectral_rmse',
         'inter_u_composite',
-        'inter_v_corr',
-        'inter_v_r2',
-        'inter_v_rmse',
-        'inter_v_mae',
-        'inter_v_peak_error',
-        'inter_v_spectral_rmse',
-        'inter_v_composite',
     ]
     for key in metric_keys:
         values = np.asarray(metrics.get(key, np.array([])), dtype=np.float64)
         summary[f'{key}_mean'] = float(np.mean(values)) if values.size > 0 else float('nan')
-    u_values = np.asarray(metrics.get('inter_u_composite', np.array([])), dtype=np.float64)
-    v_values = np.asarray(metrics.get('inter_v_composite', np.array([])), dtype=np.float64)
-    if u_values.size > 0 and v_values.size == u_values.size:
-        summary['mean_u_v_composite_mean'] = float(np.mean(0.5 * (u_values + v_values)))
-    else:
-        summary['mean_u_v_composite_mean'] = float('nan')
     return summary
 
 
@@ -457,11 +341,6 @@ def _append_metric_group(lines: List[str], title: str, summary: Dict[str, float]
     lines.append(f"  U R2 mean:        {summary['inter_u_r2_mean']:.6f}")
     lines.append(f"  U RMSE mean:      {summary['inter_u_rmse_mean']:.6f}")
     lines.append(f"  U Composite mean: {summary['inter_u_composite_mean']:.6f}")
-    lines.append(f"  V Corr mean:      {summary['inter_v_corr_mean']:.6f}")
-    lines.append(f"  V R2 mean:        {summary['inter_v_r2_mean']:.6f}")
-    lines.append(f"  V RMSE mean:      {summary['inter_v_rmse_mean']:.6f}")
-    lines.append(f"  V Composite mean: {summary['inter_v_composite_mean']:.6f}")
-    lines.append(f"  U/V Composite:    {summary['mean_u_v_composite_mean']:.6f}")
 
 
 def format_evaluation_report(
@@ -481,7 +360,7 @@ def format_evaluation_report(
         '=' * 80,
         'Evaluation Summary',
         '=' * 80,
-        'ranking_score: mean_u_v_composite; worst top-k excludes anomaly samples when caller provides a main mask.',
+        'ranking_score: inter_u_composite; worst top-k excludes anomaly samples when caller provides a main mask.',
     ]
 
     for group_name, title in [
@@ -514,14 +393,14 @@ def format_evaluation_report(
         f"  U R2 p5:                   {tail_diagnostics['r2_p5']:.6f}",
         f"  U RMSE p95:                {tail_diagnostics['rmse_p95']:.6f}",
         f"  U Peak Error p95:          {tail_diagnostics['peak_error_p95']:.6f}",
-        f"  U/V Composite p5:          {tail_diagnostics['composite_p5']:.6f}",
+        f"  U Composite p5:            {tail_diagnostics['composite_p5']:.6f}",
         f"  Worst-{top_k} Mean U Corr: {tail_diagnostics['hardest_k_mean_corr']:.6f}",
         f"  Worst-{top_k} Mean U R2:   {tail_diagnostics['hardest_k_mean_r2']:.6f}",
         f"  Worst-{top_k} Mean Score:  {tail_diagnostics['hardest_k_mean_composite']:.6f}",
         '',
         f'[worst top-{top_k} samples]',
-        'rank | test_idx | global_idx | cluster | score | u_corr | u_r2 | u_rmse | u_comp | v_corr | v_r2 | v_rmse | v_comp',
-        '-' * 135,
+        'rank | test_idx | global_idx | cluster | score | u_corr | u_r2 | u_rmse | u_comp',
+        '-' * 100,
     ])
 
     top_k = min(int(top_k), len(worst_order))
@@ -535,11 +414,7 @@ def format_evaluation_report(
             f"{sample_diagnostics['u_corr'][idx]:>6.4f} | "
             f"{sample_diagnostics['u_r2'][idx]:>6.4f} | "
             f"{sample_diagnostics['u_rmse'][idx]:>6.4f} | "
-            f"{sample_diagnostics['u_composite'][idx]:>6.4f} | "
-            f"{sample_diagnostics['v_corr'][idx]:>6.4f} | "
-            f"{sample_diagnostics['v_r2'][idx]:>6.4f} | "
-            f"{sample_diagnostics['v_rmse'][idx]:>6.4f} | "
-            f"{sample_diagnostics['v_composite'][idx]:>6.4f}"
+            f"{sample_diagnostics['u_composite'][idx]:>6.4f}"
         )
 
     lines.append('\n' + '=' * 80)
@@ -588,24 +463,14 @@ def compute_hard_aware_selection_score(
     hard_cluster_weight: float,
     hardest_k_weight: float,
 ) -> Dict[str, float]:
-    """Score checkpoints with main, hard-cluster, and hardest-k quality."""
+    """Score checkpoints with main, hard-cluster, and hardest-k displacement quality."""
 
-    u_composite = np.asarray(all_metrics['inter_u_composite'], dtype=np.float64)
-    if 'inter_v_composite' in all_metrics:
-        v_composite = np.asarray(all_metrics['inter_v_composite'], dtype=np.float64)
-        composite = 0.5 * (u_composite + v_composite)
-        selection_metric = 'mean_u_v_composite'
-    else:
-        composite = u_composite
-        selection_metric = 'inter_u_composite'
+    composite = np.asarray(all_metrics['inter_u_composite'], dtype=np.float64)
     global_indices = np.asarray(global_indices, dtype=np.int64)
     cluster_ids = np.asarray(cluster_ids, dtype=np.int64)
 
     anomaly_indices = np.asarray(anomaly_global_indices, dtype=np.int64)
-    if anomaly_indices.size == 0:
-        main_mask = np.ones(len(global_indices), dtype=bool)
-    else:
-        main_mask = ~np.isin(global_indices, anomaly_indices)
+    main_mask = ~np.isin(global_indices, anomaly_indices) if anomaly_indices.size > 0 else np.ones(len(global_indices), dtype=bool)
 
     full_score = float(np.mean(composite)) if composite.size > 0 else float('-inf')
     main_values = composite[main_mask]
@@ -613,11 +478,7 @@ def compute_hard_aware_selection_score(
 
     hard_cluster_mask = main_mask & np.isin(cluster_ids, np.asarray(hard_cluster_ids, dtype=np.int64))
     hard_cluster_values = composite[hard_cluster_mask]
-    hard_cluster_score = (
-        float(np.mean(hard_cluster_values))
-        if hard_cluster_values.size > 0
-        else main_score
-    )
+    hard_cluster_score = float(np.mean(hard_cluster_values)) if hard_cluster_values.size > 0 else main_score
 
     candidate_indices = np.flatnonzero(main_mask)
     if candidate_indices.size == 0:
@@ -625,11 +486,7 @@ def compute_hard_aware_selection_score(
     hard_k = max(1, min(int(hard_k), int(candidate_indices.size)))
     hardest_order = candidate_indices[np.argsort(composite[candidate_indices])]
     hardest_values = composite[hardest_order[:hard_k]]
-    hardest_k_score = (
-        float(np.mean(hardest_values))
-        if hardest_values.size > 0
-        else main_score
-    )
+    hardest_k_score = float(np.mean(hardest_values)) if hardest_values.size > 0 else main_score
 
     score = (
         float(main_weight) * main_score +
@@ -645,7 +502,7 @@ def compute_hard_aware_selection_score(
         'main_count': int(np.sum(main_mask)),
         'hard_cluster_count': int(np.sum(hard_cluster_mask)),
         'hardest_k_count': int(hardest_values.size),
-        'selection_metric': selection_metric,
+        'selection_metric': 'inter_u_composite',
     }
 
 
@@ -670,11 +527,6 @@ def format_p0_metric_summary(
         lines.append(f"  U R2 mean:        {summary['inter_u_r2_mean']:.6f}")
         lines.append(f"  U RMSE mean:      {summary['inter_u_rmse_mean']:.6f}")
         lines.append(f"  U Composite mean: {summary['inter_u_composite_mean']:.6f}")
-        lines.append(f"  V Corr mean:      {summary['inter_v_corr_mean']:.6f}")
-        lines.append(f"  V R2 mean:        {summary['inter_v_r2_mean']:.6f}")
-        lines.append(f"  V RMSE mean:      {summary['inter_v_rmse_mean']:.6f}")
-        lines.append(f"  V Composite mean: {summary['inter_v_composite_mean']:.6f}")
-        lines.append(f"  U/V Composite:    {summary['mean_u_v_composite_mean']:.6f}")
 
     if selection_score:
         lines.extend([
@@ -721,11 +573,6 @@ def save_sample_diagnostics_csv(sample_diagnostics: Dict[str, np.ndarray], save_
         'u_rmse',
         'u_peak_error',
         'u_composite',
-        'v_corr',
-        'v_r2',
-        'v_rmse',
-        'v_peak_error',
-        'v_composite',
         'min_story_corr',
         'min_story_r2',
         'story1_corr',
@@ -751,11 +598,6 @@ def save_sample_diagnostics_csv(sample_diagnostics: Dict[str, np.ndarray], save_
                 float(sample_diagnostics['u_rmse'][sample_idx]),
                 float(sample_diagnostics['u_peak_error'][sample_idx]),
                 float(sample_diagnostics['u_composite'][sample_idx]),
-                float(sample_diagnostics['v_corr'][sample_idx]),
-                float(sample_diagnostics['v_r2'][sample_idx]),
-                float(sample_diagnostics['v_rmse'][sample_idx]),
-                float(sample_diagnostics['v_peak_error'][sample_idx]),
-                float(sample_diagnostics['v_composite'][sample_idx]),
                 float(sample_diagnostics['min_story_corr'][sample_idx]),
                 float(sample_diagnostics['min_story_r2'][sample_idx]),
                 float(sample_diagnostics['story1_corr'][sample_idx]),

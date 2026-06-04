@@ -33,7 +33,33 @@ def _pad_for_patch(x: Tensor, patch_len: int, stride: int) -> tuple[Tensor, int]
     return x_padded, seq_len
 
 
-def _build_mlp(
+def _iter_time_slices(seq_len: int, window_len: int, stride: int) -> list[tuple[int, int]]:
+    """Build non-overlapping or strided time slices that cover the full sequence."""
+
+    if window_len <= 0:
+        raise ValueError(f'window_len must be positive, got {window_len}.')
+    if stride <= 0:
+        raise ValueError(f'stride must be positive, got {stride}.')
+
+    slices: list[tuple[int, int]] = []
+    start = 0
+    while start < seq_len:
+        end = min(start + window_len, seq_len)
+        slices.append((start, end))
+        if end >= seq_len:
+            break
+        start += stride
+    return slices
+
+
+def _detach_lstm_state(state: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:
+    """Carry LSTM state values across windows while cutting cross-window gradients."""
+
+    h, c = state
+    return h.detach(), c.detach()
+
+
+def _build_ffn(
     input_dim: int,
     hidden_dim: int,
     output_dim: int,
@@ -41,7 +67,7 @@ def _build_mlp(
     dropout: float,
     activation: str,
 ) -> nn.Sequential:
-    """Build a normalized two-layer MLP head."""
+    """Build the two-linear-layer response head."""
 
     return nn.Sequential(
         nn.LayerNorm(input_dim),
@@ -50,80 +76,6 @@ def _build_mlp(
         nn.Dropout(dropout),
         nn.Linear(hidden_dim, output_dim),
     )
-
-
-def _build_projector(
-    input_dim: int,
-    output_dim: int,
-    *,
-    dropout: float,
-    activation: str,
-) -> nn.Sequential:
-    """Project time-step features into a branch-specific hidden space."""
-
-    return nn.Sequential(
-        nn.LayerNorm(input_dim),
-        nn.Linear(input_dim, output_dim),
-        get_activation_fn(activation),
-        nn.Dropout(dropout),
-    )
-
-
-class BranchContextFusion(nn.Module):
-    """Inject trunk context into the displacement branch through a learned scale."""
-
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        displacement_dim: int,
-        init_scale: float,
-        dropout: float,
-        activation: str,
-    ) -> None:
-        super().__init__()
-        self.displacement_value = _build_projector(
-            input_dim=input_dim,
-            output_dim=displacement_dim,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.alpha_u = nn.Parameter(torch.tensor(float(init_scale)))
-
-    def forward(self, context: Tensor) -> Tensor:
-        return self.alpha_u * self.displacement_value(context)
-
-    def get_alphas(self) -> dict[str, float]:
-        return {
-            'alpha_v': 0.0,
-            'alpha_u': float(self.alpha_u.detach().item()),
-        }
-
-
-class CausalConvBlock(nn.Module):
-    """Single-kernel causal Conv1d block for per-step branch features."""
-
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        output_dim: int,
-        kernel_size: int,
-        dropout: float,
-        activation: str,
-    ) -> None:
-        super().__init__()
-        self.kernel_size = int(kernel_size)
-        self.norm = nn.LayerNorm(int(input_dim))
-        self.conv = nn.Conv1d(int(input_dim), int(output_dim), kernel_size=self.kernel_size)
-        self.act = get_activation_fn(activation)
-        self.dropout = nn.Dropout(dropout)
-
-    def forward(self, x: Tensor) -> Tensor:
-        x = self.norm(x).transpose(1, 2)
-        x = F.pad(x, (self.kernel_size - 1, 0))
-        x = self.conv(x).transpose(1, 2)
-        return self.dropout(self.act(x))
 
 
 class EventEncoder(nn.Module):
@@ -252,213 +204,8 @@ class EventEncoder(nn.Module):
         return self.output_norm(torch.cat([local_feature, global_feature, raw_feature], dim=-1))
 
 
-class DualResponseBranch(nn.Module):
-    """Predict inter-story displacement and velocity from shared trunk states."""
-
-    def __init__(
-        self,
-        *,
-        n_dof: int,
-        dt: float,
-        input_dim: int,
-        velocity_project_dim: int,
-        displacement_project_dim: int,
-        branch_context_dim: int,
-        context_residual_init_scale: float,
-        velocity_conv_kernel_size: int,
-        velocity_hidden_dim: int,
-        velocity_num_layers: int,
-        velocity_decoder_hidden_dim: int,
-        displacement_conv_kernel_size: int,
-        displacement_hidden_dim: int,
-        displacement_num_layers: int,
-        displacement_decoder_hidden_dim: int,
-        dropout: float,
-        activation: str,
-    ) -> None:
-        super().__init__()
-        self.n_dof = int(n_dof)
-        self.dt = float(dt)
-        self.velocity_projector = _build_projector(
-            input_dim=input_dim,
-            output_dim=velocity_project_dim,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.vel_conv = CausalConvBlock(
-            input_dim=int(velocity_project_dim),
-            output_dim=int(velocity_project_dim),
-            kernel_size=velocity_conv_kernel_size,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.displacement_projector = _build_projector(
-            input_dim=input_dim,
-            output_dim=displacement_project_dim,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.context_residual = BranchContextFusion(
-            input_dim=branch_context_dim,
-            displacement_dim=displacement_project_dim,
-            init_scale=context_residual_init_scale,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.disp_conv = CausalConvBlock(
-            input_dim=int(displacement_project_dim),
-            output_dim=int(displacement_project_dim),
-            kernel_size=int(displacement_conv_kernel_size),
-            dropout=dropout,
-            activation=activation,
-        )
-        self.vel_lstm = nn.LSTM(
-            input_size=int(velocity_project_dim),
-            hidden_size=velocity_hidden_dim,
-            num_layers=velocity_num_layers,
-            batch_first=True,
-            dropout=dropout if velocity_num_layers > 1 else 0.0,
-        )
-        self.disp_lstm = nn.LSTM(
-            input_size=int(displacement_project_dim),
-            hidden_size=displacement_hidden_dim,
-            num_layers=displacement_num_layers,
-            batch_first=True,
-            dropout=dropout if displacement_num_layers > 1 else 0.0,
-        )
-        self.disp_head = _build_mlp(
-            input_dim=displacement_hidden_dim,
-            hidden_dim=displacement_decoder_hidden_dim,
-            output_dim=self.n_dof,
-            dropout=dropout,
-            activation=activation,
-        )
-        self.vel_head = _build_mlp(
-            input_dim=velocity_hidden_dim,
-            hidden_dim=velocity_decoder_hidden_dim,
-            output_dim=self.n_dof,
-            dropout=dropout,
-            activation=activation,
-        )
-
-    def forward(self, shared_h: Tensor, branch_context: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
-        """Run the displacement and velocity branches and return diagnostics features."""
-
-        vel_feature = self.velocity_projector(shared_h)
-        disp_input = self.displacement_projector(shared_h)
-        if branch_context is None:
-            raise ValueError('branch_context is required for displacement context residual.')
-        disp_input = disp_input + self.context_residual(branch_context)
-        vel_feature = self.vel_conv(vel_feature)
-        disp_feature = self.disp_conv(disp_input)
-        vel_h, _ = self.vel_lstm(vel_feature)
-        inter_v = self.vel_head(vel_h)
-        disp_h, _ = self.disp_lstm(disp_feature)
-        inter_u_base = self.disp_head(disp_h)
-        branch_feature = torch.cat([disp_feature, vel_feature], dim=-1)
-        return inter_u_base, inter_v, branch_feature
-
-    def get_context_residual_alphas(self) -> dict[str, float]:
-        if self.context_residual is None:
-            return {'alpha_v': 0.0, 'alpha_u': 0.0}
-        return self.context_residual.get_alphas()
-
-
-class VectorIntegrationPathway(nn.Module):
-    """Fuse velocity integration with direct displacement prediction."""
-
-    def __init__(
-        self,
-        *,
-        dt: float,
-        n_dof: int,
-        hidden_dim: int,
-        n_layers: int,
-        dropout: float,
-        init_alpha: float,
-        integration_method: str,
-    ) -> None:
-        super().__init__()
-        self.dt = float(dt)
-        self.n_dof = int(n_dof)
-        self.integration_method = str(integration_method)
-        if self.integration_method not in {'trapezoidal', 'demean_simpson'}:
-            raise ValueError(f'Unsupported integration_method: {self.integration_method}')
-        self.drift_lstm = nn.LSTM(
-            input_size=self.n_dof * 2,
-            hidden_size=int(hidden_dim),
-            num_layers=int(n_layers),
-            batch_first=True,
-            dropout=dropout if int(n_layers) > 1 else 0.0,
-        )
-        self.correction_fc = nn.Sequential(
-            nn.Linear(int(hidden_dim), max(1, int(hidden_dim) // 2)),
-            nn.SiLU(),
-            nn.Linear(max(1, int(hidden_dim) // 2), self.n_dof),
-        )
-        self.raw_alpha = nn.Parameter(torch.tensor(float(init_alpha)))
-        nn.init.zeros_(self.correction_fc[-1].weight)
-        nn.init.zeros_(self.correction_fc[-1].bias)
-
-    def _trapezoidal_integrate(self, v: Tensor) -> Tensor:
-        """Integrate velocity with the trapezoidal rule."""
-
-        integrated = torch.zeros_like(v)
-        if v.shape[1] < 2:
-            return integrated
-        increments = (v[:, :-1, :] + v[:, 1:, :]) * (0.5 * self.dt)
-        integrated[:, 1:, :] = torch.cumsum(increments, dim=1)
-        return integrated
-
-    def _demean_simpson_integrate(self, v: Tensor) -> Tensor:
-        """Remove mean velocity drift, then integrate with Simpson increments."""
-
-        v = v - torch.mean(v, dim=1, keepdim=True)
-        integrated = torch.zeros_like(v)
-        if v.shape[1] < 2:
-            return integrated
-
-        integrated[:, 1, :] = 0.5 * (v[:, 0, :] + v[:, 1, :]) * self.dt
-        if v.shape[1] < 3:
-            return integrated
-
-        even_increments = (
-            v[:, 0:-2:2, :] + 4.0 * v[:, 1:-1:2, :] + v[:, 2::2, :]
-        ) * (self.dt / 3.0)
-        integrated[:, 2::2, :] = torch.cumsum(even_increments, dim=1)
-
-        if v.shape[1] > 3:
-            odd_increments = (
-                v[:, 1:-2:2, :] + 4.0 * v[:, 2:-1:2, :] + v[:, 3::2, :]
-            ) * (self.dt / 3.0)
-            integrated[:, 3::2, :] = integrated[:, 1:2, :] + torch.cumsum(odd_increments, dim=1)
-
-        return integrated
-
-    def _integrate_velocity(self, v: Tensor) -> Tensor:
-        """Dispatch to the configured numerical integration method."""
-
-        if self.integration_method == 'trapezoidal':
-            return self._trapezoidal_integrate(v)
-        return self._demean_simpson_integrate(v)
-
-    def forward(self, v_pred: Tensor, u_branch: Tensor) -> Tensor:
-        """Blend integrated velocity, direct displacement, and learned correction."""
-
-        u_integrated = self._integrate_velocity(v_pred)
-        combined = torch.cat([u_integrated, u_branch], dim=-1)
-        lstm_out, _ = self.drift_lstm(combined)
-        correction = self.correction_fc(lstm_out)
-        alpha = torch.sigmoid(self.raw_alpha)
-        return alpha * u_integrated + (1.0 - alpha) * u_branch + correction
-
-    def get_alpha(self) -> float:
-        with torch.no_grad():
-            return torch.sigmoid(self.raw_alpha).item()
-
-
 class MSPhyLSTM(nn.Module):
-    """Multi-scale PhyLSTM model with event encoding, shared trunk, and dual response heads."""
+    """Event/physics-state encoder, two-layer LSTM, and displacement head."""
 
     def __init__(
         self,
@@ -479,33 +226,29 @@ class MSPhyLSTM(nn.Module):
         physics_state_proj_dim: int,
         lstm_hidden_size: int,
         lstm_num_layers: int,
-        velocity_project_dim: int,
-        displacement_project_dim: int,
-        context_residual_init_scale: float,
-        velocity_conv_kernel_size: int,
-        velocity_hidden_dim: int,
-        velocity_num_layers: int,
-        velocity_decoder_hidden_dim: int,
-        displacement_conv_kernel_size: int,
-        displacement_hidden_dim: int,
-        displacement_num_layers: int,
-        displacement_decoder_hidden_dim: int,
-        use_integration_pathway: bool,
-        integration_hidden_dim: int,
-        integration_num_layers: int,
-        integration_init_alpha: float,
-        integration_method: str,
+        response_ffn_hidden_dim: int,
+        use_segmented_prediction: bool = False,
+        segment_window_len: int = 512,
+        segment_stride: int = 512,
+        segment_state_mode: str = 'carry_detached',
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
         super().__init__()
         self.n_floors = int(n_floors)
+        self.dt = float(dt)
         self.event_dim = int(event_local_dim + event_global_dim + event_raw_dim)
         self.physics_state_dim = int(physics_state_dim)
         self.physics_state_proj_dim = int(physics_state_proj_dim)
-        self.shared_h_dim = int(lstm_hidden_size)
-        self.use_integration_pathway = bool(use_integration_pathway)
         self.use_physics_state = self.physics_state_dim > 0 and self.physics_state_proj_dim > 0
+        self.use_segmented_prediction = bool(use_segmented_prediction)
+        self.segment_window_len = int(segment_window_len)
+        self.segment_stride = int(segment_stride)
+        self.segment_state_mode = str(segment_state_mode)
+        if self.segment_state_mode not in {'carry_detached', 'independent'}:
+            raise ValueError(f'Unsupported segment_state_mode: {self.segment_state_mode}')
+        if self.use_segmented_prediction and self.segment_stride != self.segment_window_len:
+            raise ValueError('Segmented prediction currently supports non-overlapping windows only.')
 
         self.event_encoder = EventEncoder(
             local_dim=event_local_dim,
@@ -533,47 +276,24 @@ class MSPhyLSTM(nn.Module):
             self.physics_state_norm = None
             self.physics_state_proj = None
 
-        self.trunk_input_dim = self.event_dim + (self.physics_state_proj_dim if self.use_physics_state else 0)
-        self.trunk_input_norm = nn.LayerNorm(self.trunk_input_dim)
-        self.trunk_lstm = nn.LSTM(
-            input_size=self.trunk_input_dim,
+        self.lstm_input_dim = self.event_dim + (self.physics_state_proj_dim if self.use_physics_state else 0)
+        self.lstm_input_norm = nn.LayerNorm(self.lstm_input_dim)
+        self.response_lstm = nn.LSTM(
+            input_size=self.lstm_input_dim,
             hidden_size=int(lstm_hidden_size),
             num_layers=int(lstm_num_layers),
             batch_first=True,
             dropout=dropout if int(lstm_num_layers) > 1 else 0.0,
         )
-
-        self.response_branch = DualResponseBranch(
-            n_dof=self.n_floors,
-            dt=dt,
-            input_dim=self.shared_h_dim,
-            velocity_project_dim=int(velocity_project_dim),
-            displacement_project_dim=int(displacement_project_dim),
-            branch_context_dim=self.trunk_input_dim,
-            context_residual_init_scale=float(context_residual_init_scale),
-            velocity_conv_kernel_size=int(velocity_conv_kernel_size),
-            velocity_hidden_dim=int(velocity_hidden_dim),
-            velocity_num_layers=int(velocity_num_layers),
-            velocity_decoder_hidden_dim=int(velocity_decoder_hidden_dim),
-            displacement_conv_kernel_size=int(displacement_conv_kernel_size),
-            displacement_hidden_dim=int(displacement_hidden_dim),
-            displacement_num_layers=int(displacement_num_layers),
-            displacement_decoder_hidden_dim=int(displacement_decoder_hidden_dim),
+        self.response_head = _build_ffn(
+            input_dim=int(lstm_hidden_size),
+            hidden_dim=int(response_ffn_hidden_dim),
+            output_dim=self.n_floors,
             dropout=dropout,
             activation=activation,
         )
 
-        self.integration_pathway = VectorIntegrationPathway(
-            dt=dt,
-            n_dof=self.n_floors,
-            hidden_dim=int(integration_hidden_dim),
-            n_layers=int(integration_num_layers),
-            dropout=dropout,
-            init_alpha=float(integration_init_alpha),
-            integration_method=integration_method,
-        ) if self.use_integration_pathway else None
-
-    def _build_trunk_input(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor:
+    def _build_lstm_input(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor:
         """Join event features with optional physics-state features."""
 
         if not self.use_physics_state:
@@ -592,12 +312,32 @@ class MSPhyLSTM(nn.Module):
         phys_feature = self.physics_state_proj(self.physics_state_norm(physics_state))
         return torch.cat([event_feature, phys_feature], dim=-1)
 
-    def _encode_shared_context(self, trunk_input: Tensor) -> Tensor:
-        """Encode shared temporal context for both response branches."""
+    def _run_response_lstm(self, lstm_input: Tensor) -> Tensor:
+        """Run the full sequence through the two-layer response LSTM."""
 
-        trunk_input = self.trunk_input_norm(trunk_input)
-        trunk_output, _ = self.trunk_lstm(trunk_input)
-        return trunk_output
+        lstm_input = self.lstm_input_norm(lstm_input)
+        lstm_output, _ = self.response_lstm(lstm_input)
+        return lstm_output
+
+    def _run_response_lstm_segmented(self, lstm_input: Tensor) -> Tensor:
+        """Run each window through all LSTM layers before carrying state forward."""
+
+        lstm_input = self.lstm_input_norm(lstm_input)
+        outputs = []
+        state: tuple[Tensor, Tensor] | None = None
+        for start, end in _iter_time_slices(
+            lstm_input.shape[1],
+            self.segment_window_len,
+            self.segment_stride,
+        ):
+            chunk = lstm_input[:, start:end, :]
+            if state is None:
+                chunk_output, state = self.response_lstm(chunk)
+            else:
+                chunk_output, state = self.response_lstm(chunk, state)
+            outputs.append(chunk_output)
+            state = None if self.segment_state_mode == 'independent' else _detach_lstm_state(state)
+        return torch.cat(outputs, dim=1)
 
     def forward(
         self,
@@ -605,33 +345,26 @@ class MSPhyLSTM(nn.Module):
         physics_state: Tensor | None = None,
         return_diagnostics: bool = False,
     ) -> dict[str, Tensor]:
-        """Predict displacement and velocity; optionally return intermediate diagnostics."""
+        """Predict inter-story displacement; optionally return diagnostics."""
 
         if ag.dim() == 2:
             ag = ag.unsqueeze(-1)
 
         event_feature = self.event_encoder(ag)
-        branch_context = self._build_trunk_input(event_feature, physics_state)
-        shared_h = self._encode_shared_context(branch_context)
-
-        inter_u_base, inter_v, branch_feature = self.response_branch(
-            shared_h,
-            branch_context=branch_context,
-        )
-        inter_u = inter_u_base
-
-        if self.integration_pathway is not None:
-            inter_u = self.integration_pathway(inter_v.detach(), inter_u)
+        lstm_input = self._build_lstm_input(event_feature, physics_state)
+        if self.use_segmented_prediction:
+            lstm_output = self._run_response_lstm_segmented(lstm_input)
+        else:
+            lstm_output = self._run_response_lstm(lstm_input)
+        inter_u = self.response_head(lstm_output)
 
         outputs = {
             'inter_u': inter_u,
-            'inter_v': inter_v,
-            'inter_u_base': inter_u_base,
         }
         if return_diagnostics:
             outputs.update({
                 'event_feature': event_feature,
-                'shared_h': shared_h,
-                'floor_feature': branch_feature,
+                'lstm_input': lstm_input,
+                'lstm_output': lstm_output,
             })
         return outputs

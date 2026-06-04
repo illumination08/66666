@@ -7,7 +7,6 @@ import torch
 from torch.utils.data import DataLoader
 
 from config import HyperParameters
-from losses.famo import FAMOBalancer
 from losses.physics_loss import EnhancedPhysicsLoss
 from models.ms_phylstm import MSPhyLSTM
 from training.data import (
@@ -19,20 +18,20 @@ from training.data import (
 )
 from training.engine import MSPhyLSTMTrainer, sync_cuda_if_needed
 from training.evaluation import (
-    build_p0_metric_groups,
     build_cluster_metric_groups,
+    build_p0_metric_groups,
     build_sample_diagnostics,
     compute_hard_aware_selection_score,
     compute_tail_diagnostics,
     evaluate_predictions,
     print_and_save_evaluation_report,
-    save_sample_diagnostics_csv,
     save_model_diagnostics_csv,
     save_model_diagnostics_summary,
+    save_sample_diagnostics_csv,
     slice_metric_dict_by_indices,
+    summarize_metric_group,
     summarize_model_diagnostics,
     summarize_p0_metric_groups,
-    summarize_metric_group,
 )
 from training.visualization import (
     plot_correlation_histogram,
@@ -46,33 +45,18 @@ from utils.metrics import evaluate_batch_metrics
 
 
 def _resolve_validation_loss(best_val_loss: float) -> str:
-    #判断是否为实数，是则返回；如果不是，则返回N/A
     if np.isfinite(best_val_loss):
         return f'{best_val_loss:.4e}'
     return 'N/A'
 
 
 def _resolve_validation_score(score: float) -> str:
-
     if np.isfinite(score):
         return f'{score:.6f}'
     return 'N/A'
 
 
 def _get_current_lr(optimizer: torch.optim.Optimizer) -> float:
-    '''参数组param_groups大概形式为
-    [
-    {
-        'params': [...模型所有可训练参数...],
-        'lr': 0.001,
-        'betas': (0.9, 0.999),
-        'eps': 1e-08,
-        'weight_decay': 0,
-        'amsgrad': False,
-        ...
-    }
-    ]    
-    '''
     return float(optimizer.param_groups[0]['lr'])
 
 
@@ -88,12 +72,10 @@ def _build_epoch_log(
     avg_epoch_time: float,
     lr: float,
 ) -> str:
-    """每轮日志打印内容."""
-
     parts = [
         f'Epoch {epoch}/{total_epochs}',
-        'Mode=ms_phylstm_dual_u_v_shared_stem',
-        f'TrainLoss={train_loss:.4e}',    #：.4 保留四位小数；e科学技术法
+        'Mode=ms_phylstm_event_physics_lstm_ffn',
+        f'TrainLoss={train_loss:.4e}',
         f'ValLoss={val_loss:.4e}',
         f'Best={_resolve_validation_loss(best_val_loss)}',
         f'ValScore={_resolve_validation_score(val_select_score)}',
@@ -109,9 +91,9 @@ def _summarize_model_parameter_stats(model: MSPhyLSTM) -> dict[str, dict[str, fl
 
     module_specs = [
         ('event_encoder', getattr(model, 'event_encoder', None)),
-        ('trunk_lstm', getattr(model, 'trunk_lstm', None)),
-        ('response_branch', getattr(model, 'response_branch', None)),
-        ('integration_pathway', getattr(model, 'integration_pathway', None)),
+        ('physics_state_proj', getattr(model, 'physics_state_proj', None)),
+        ('response_lstm', getattr(model, 'response_lstm', None)),
+        ('response_head', getattr(model, 'response_head', None)),
     ]
 
     summary: dict[str, dict[str, float]] = {}
@@ -130,6 +112,7 @@ def _summarize_model_parameter_stats(model: MSPhyLSTM) -> dict[str, dict[str, fl
         }
     return summary
 
+
 def _save_parameter_diagnostics(summary: dict[str, dict[str, float]], save_path: str) -> None:
     """Persist parameter statistics as a plain-text report."""
 
@@ -147,25 +130,9 @@ def _save_parameter_diagnostics(summary: dict[str, dict[str, float]], save_path:
         f.write('\n'.join(lines) + '\n')
 
 
-def _get_context_residual_alphas(model: MSPhyLSTM) -> dict[str, float]:
-    """Read learned context-residual scaling factors for logging."""
-
-    response_branch = getattr(model, 'response_branch', None)
-    if response_branch is None or not hasattr(response_branch, 'get_context_residual_alphas'):
-        return {'alpha_v': 0.0, 'alpha_u': 0.0}
-    return response_branch.get_context_residual_alphas()
-
 def _build_dataloader_kwargs(hp: HyperParameters) -> dict:
     """Build DataLoader kwargs with optional persistent workers."""
-    '''
-    先一次性读取 .mat 数据文件
-    → 构造 MRFDataset，把数据放在 CPU 内存里
-    → DataLoader worker 根据索引取样本
-    → worker 把多个样本拼成 batch
-    → 主进程拿到 batch
-    → 在 [training/engine.py:102](d:/yjxdesign2/future/training/engine.py:102) 搬到 GPU
-    → 模型计算
-    '''
+
     num_workers = max(0, int(hp.loader_num_workers))
     kwargs = {
         'pin_memory': torch.cuda.is_available(),
@@ -178,14 +145,13 @@ def _build_dataloader_kwargs(hp: HyperParameters) -> dict:
 
 def _build_train_sample_weights(
     *,
-    global_indices: np.ndarray,  #（训练集）样本的全局编号，0based
-    cluster_ids_all: np.ndarray, #全体样本的cluster编号；
+    global_indices: np.ndarray,
+    cluster_ids_all: np.ndarray,
     hp: HyperParameters,
 ) -> np.ndarray:
     """Assign larger sample weights to hard clusters during loss computation."""
 
     weights = np.ones(len(global_indices), dtype=np.float32)
-    #查看训练集中的样本cluster编号是否在hard_cluster_ids里，在，则在该位置输出True,否则输出false;
     hard_mask = np.isin(cluster_ids_all[global_indices], np.asarray(hp.hard_cluster_ids, dtype=np.int64))
     anomaly_mask = np.isin(global_indices, np.asarray(hp.anomaly_global_indices, dtype=np.int64))
     weights[hard_mask & ~anomaly_mask] = float(hp.hard_cluster_loss_weight)
@@ -209,7 +175,6 @@ def _evaluate_selection_score(
         data_loader,
         device,
         target_scale=None,
-        velocity_scale=None,
         diagnostics_enabled=False,
     )
     metrics = evaluate_batch_metrics(results, dt=dt)
@@ -248,13 +213,12 @@ def main():
 
     data = load_mrf_data(hp.data_path)
     print(
-        f"Loaded: X={data['X'].shape}, Y={data['Y'].shape}, V={data['V'].shape} | "
+        f"Loaded: X={data['X'].shape}, Y={data['Y'].shape} | "
         f"train={len(data['train_idx'])}, val={len(data['val_idx'])}, test={len(data['test_idx'])}"
     )
 
-    X_raw = data['X']       #为归一化的输入ag
+    X_raw = data['X']
     Y = data['Y']
-    V = data['V']
     physics_state = data.get('physics_state')
     train_idx = data['train_idx']
     val_idx = data['val_idx']
@@ -264,7 +228,7 @@ def main():
     if hp.use_physics_state_features:
         if physics_state is None:
             raise ValueError('use_physics_state_features=True, but physics_state_tf is missing from data_path.')
-        if physics_state.shape[:2] != X_raw.shape:    #判断前两位的维度是否相同
+        if physics_state.shape[:2] != X_raw.shape:
             raise ValueError(
                 f'physics_state_tf shape {physics_state.shape} does not match input_tf shape {X_raw.shape}.'
             )
@@ -289,12 +253,11 @@ def main():
         X = apply_input_normalization(X_raw, normalizer)
         print('\nInput normalization enabled:')
         print(f"  input |ag| p{hp.normalization_percentile:.0f}: {normalizer['input_scale']:.6f}")
-        print('  target inter_u/inter_v: no normalization')
+        print('  target inter_u: no normalization')
     else:
         normalizer = {
             'input_scale': np.float64(1.0),
             'target_scale': np.ones(hp.n_dof, dtype=np.float64),
-            'velocity_scale': np.ones(hp.n_dof, dtype=np.float64),
             'percentile': 100.0,
         }
 
@@ -308,24 +271,21 @@ def main():
         f'weight={hp.hard_cluster_loss_weight:.2f}, '
         f'weighted_samples={int(np.sum(train_sample_weights > 1.0))}'
     )
-    #把训练数据封装成 PyTorch 标准数据集对象
+
     train_dataset = MRFDataset(
         X[train_idx],
         Y[train_idx],
-        V[train_idx],
         sample_weight=train_sample_weights,
         physics_state=physics_state[train_idx] if physics_state is not None else None,
     )
     val_dataset = MRFDataset(
         X[val_idx],
         Y[val_idx],
-        V[val_idx],
         physics_state=physics_state[val_idx] if physics_state is not None else None,
     )
     test_dataset = MRFDataset(
         X[test_idx],
         Y[test_idx],
-        V[test_idx],
         physics_state=physics_state[test_idx] if physics_state is not None else None,
     )
 
@@ -334,7 +294,7 @@ def main():
         train_dataset,
         batch_size=hp.train_batch_size,
         shuffle=True,
-        **loader_kwargs,            #**的作用是把字典 loader_kwargs 中的每一个键值对，都转换为一个独立的关键字参数传递给函数。
+        **loader_kwargs,
     )
     val_loader = DataLoader(
         val_dataset,
@@ -352,7 +312,6 @@ def main():
     model = MSPhyLSTM(
         dt=hp.dt,
         n_floors=hp.n_dof,
-
         event_local_dim=hp.event_local_dim,
         event_global_dim=hp.event_global_dim,
         event_raw_dim=hp.event_raw_dim,
@@ -365,28 +324,13 @@ def main():
         event_conv_hidden_dim=hp.event_conv_hidden_dim,
         physics_state_dim=hp.physics_state_dim if hp.use_physics_state_features else 0,
         physics_state_proj_dim=hp.physics_state_proj_dim if hp.use_physics_state_features else 0,
-        
         lstm_hidden_size=hp.lstm_hidden_size,
         lstm_num_layers=hp.lstm_num_layers,
-        
-        velocity_project_dim=hp.velocity_project_dim,
-        displacement_project_dim=hp.displacement_project_dim,
-        context_residual_init_scale=hp.context_residual_init_scale,
-        velocity_conv_kernel_size=hp.velocity_conv_kernel_size,
-        velocity_hidden_dim=hp.velocity_hidden_dim,
-        velocity_num_layers=hp.velocity_num_layers,
-        velocity_decoder_hidden_dim=hp.velocity_decoder_hidden_dim,
-        displacement_conv_kernel_size=hp.displacement_conv_kernel_size,
-        displacement_hidden_dim=hp.displacement_hidden_dim,
-        displacement_num_layers=hp.displacement_num_layers,
-        displacement_decoder_hidden_dim=hp.displacement_decoder_hidden_dim,
-        use_integration_pathway=hp.use_integration_pathway,
-        
-        integration_method=hp.integration_method,
-        integration_hidden_dim=hp.integration_hidden_dim,
-        integration_num_layers=hp.integration_num_layers,
-        integration_init_alpha=hp.integration_init_alpha,
-        
+        response_ffn_hidden_dim=hp.response_ffn_hidden_dim,
+        use_segmented_prediction=hp.use_segmented_prediction,
+        segment_window_len=hp.segment_window_len,
+        segment_stride=hp.segment_stride,
+        segment_state_mode=hp.segment_state_mode,
         dropout=hp.model_dropout,
         activation=hp.model_activation,
     ).to(device)
@@ -397,17 +341,10 @@ def main():
 
     loss_fn = EnhancedPhysicsLoss(
         lambda_inter_u=hp.loss_inter_u_weight,
-        lambda_inter_v=hp.loss_inter_v_weight,
-        lambda_inter_u_base=hp.loss_inter_u_base_weight,
-        lambda_u_to_v_consistency=hp.loss_u_to_v_consistency_weight,
         use_freq_loss=hp.enable_freq_loss,
         lambda_freq_inter_u=hp.loss_freq_inter_u_weight,
-        lambda_freq_inter_v=hp.loss_freq_inter_v_weight,
         freq_loss_type=hp.freq_loss_type,
         freq_spectrum_type=hp.freq_spectrum_type,
-        dt=hp.dt,
-        diff_kernel_size=hp.diff_kernel_size,
-        diff_learnable=hp.diff_learnable,
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=hp.learning_rate)
@@ -419,41 +356,17 @@ def main():
     )
     total_epochs = hp.num_epochs
 
-    famo = None
-    if hp.use_famo:
-        famo = FAMOBalancer(
-            n_tasks=3,
-            temperature=hp.famo_temperature,
-            momentum=hp.famo_momentum,
-            warmup_epochs=hp.famo_warmup_epochs,
-            min_weight=hp.famo_min_weight,
-        )
-        print(
-            f'FAMO enabled: groups=[u_total, v_total, u_to_v], '
-            f'temperature={hp.famo_temperature}, momentum={hp.famo_momentum}'
-        )
-
     trainer = MSPhyLSTMTrainer(
         model=model,
         loss_fn=loss_fn,
         device=device,
-        famo=famo,
     )
     history = {
         'train_loss': [],
         'val_loss': [],
         'loss_inter_u': [],
-        'loss_inter_u_base': [],
-        'loss_inter_v': [],
-        'loss_u_to_v_consistency': [],
         'loss_freq_inter_u': [],
-        'loss_freq_inter_v': [],
-        'loss_group_u': [],
-        'loss_group_v': [],
-        'loss_group_consistency': [],
-        'famo_w_u': [],
-        'famo_w_v': [],
-        'famo_w_consistency': [],
+        'floor_loss_mean': [],
         'epoch_time': [],
         'val_select_score': [],
         'val_main_score': [],
@@ -463,7 +376,7 @@ def main():
     for key in trainer.grad_module_map:
         history[key] = []
 
-    best_val_loss = float('inf')    #设置为正无穷；
+    best_val_loss = float('inf')
     best_val_select_score = float('-inf')
     best_val_selection_score_parts = {}
     best_model_path = os.path.join(experiment_dir, 'best_model.pth')
@@ -471,7 +384,7 @@ def main():
 
     print(f'\nStarting training ({total_epochs} total epochs)...')
     for epoch in range(total_epochs):
-        sync_cuda_if_needed(device)   #torch.cuda.synchronize();是一个同步屏障，它会阻塞主机线程，直到当前 CUDA 设备上所有 CUDA 流（stream）中的全部操作都完成。
+        sync_cuda_if_needed(device)
         epoch_start = time.perf_counter()
 
         train_losses = trainer.train_epoch(train_loader, optimizer, epoch=epoch)
@@ -490,22 +403,12 @@ def main():
         history['train_loss'].append(train_losses['total_loss'])
         history['val_loss'].append(val_losses['total_loss'])
         history['loss_inter_u'].append(train_losses['loss_inter_u'])
-        history['loss_inter_u_base'].append(train_losses.get('loss_inter_u_base', 0.0))
-        history['loss_inter_v'].append(train_losses['loss_inter_v'])
-        history['loss_u_to_v_consistency'].append(train_losses['loss_u_to_v_consistency'])
         history['loss_freq_inter_u'].append(train_losses.get('loss_freq_inter_u', 0.0))
-        history['loss_freq_inter_v'].append(train_losses.get('loss_freq_inter_v', 0.0))
-        history['loss_group_u'].append(train_losses.get('loss_group_u', 0.0))
-        history['loss_group_v'].append(train_losses.get('loss_group_v', 0.0))
-        history['loss_group_consistency'].append(train_losses.get('loss_group_consistency', 0.0))
-        history['famo_w_u'].append(train_losses.get('famo_w_u', 0.0))
-        history['famo_w_v'].append(train_losses.get('famo_w_v', 0.0))
-        history['famo_w_consistency'].append(train_losses.get('famo_w_consistency', 0.0))
+        history['floor_loss_mean'].append(train_losses.get('floor_loss_mean', 0.0))
         history['val_select_score'].append(val_selection_score['score'])
         history['val_main_score'].append(val_selection_score['main_overall_score'])
         history['val_hard_cluster_score'].append(val_selection_score['hard_cluster_score'])
         history['val_hardest_k_score'].append(val_selection_score['hardest_k_score'])
-        #记录模型每个模块的梯度
         for key in trainer.grad_module_map:
             history[key].append(train_losses.get(key, 0.0))
 
@@ -559,7 +462,6 @@ def main():
         test_loader,
         device,
         target_scale=None,
-        velocity_scale=None,
         diagnostics_enabled=hp.enable_model_diagnostics,
     )
     results['test_local_indices'] = np.arange(len(test_idx), dtype=np.int64)
@@ -653,18 +555,15 @@ def main():
     print(f"  Inter-story Drift R2: {np.mean(all_metrics['inter_u_r2']):.4f} (min: {np.min(all_metrics['inter_u_r2']):.4f})")
     print(f"  Inter-story Drift RMSE: {np.mean(all_metrics['inter_u_rmse']):.4f}")
     print(f"  Inter-story Drift Composite: {np.mean(all_metrics['inter_u_composite']):.4f}")
-    print(f"  Inter-story Velocity correlation: {np.mean(results['inter_v_correlations']):.4f}")
-    print(f"  Inter-story Velocity R2: {np.mean(all_metrics['inter_v_r2']):.4f} (min: {np.min(all_metrics['inter_v_r2']):.4f})")
-    print(f"  Inter-story Velocity RMSE: {np.mean(all_metrics['inter_v_rmse']):.4f}")
-    print(f"  Inter-story Velocity Composite: {np.mean(all_metrics['inter_v_composite']):.4f}")
 
     additional_info = {
-        'model_mode': 'ms_phylstm_dual_u_v_shared_stem',
-        'use_integration_pathway': hp.use_integration_pathway,
-        'integration_method': hp.integration_method,
+        'model_mode': 'ms_phylstm_event_physics_lstm_ffn',
+        'use_segmented_prediction': hp.use_segmented_prediction,
+        'segment_window_len': hp.segment_window_len,
+        'segment_stride': hp.segment_stride,
+        'segment_state_mode': hp.segment_state_mode,
         'hard_cluster_loss_weight': hp.hard_cluster_loss_weight,
-        'famo_enabled': hp.use_famo,
-        'target_normalization': 'none',
+        'target_normalization': 'inter_u none',
         'trainable_parameters': trainable_params,
         'final_train_loss': history['train_loss'][-1],
         'best_val_loss': best_val_loss,
@@ -679,16 +578,9 @@ def main():
         'mean_u_r2': np.mean(all_metrics['inter_u_r2']),
         'mean_u_rmse': np.mean(all_metrics['inter_u_rmse']),
         'mean_u_composite': np.mean(all_metrics['inter_u_composite']),
-        'mean_v_corr': np.mean(results['inter_v_correlations']),
-        'mean_v_r2': np.mean(all_metrics['inter_v_r2']),
-        'mean_v_rmse': np.mean(all_metrics['inter_v_rmse']),
-        'mean_v_composite': np.mean(all_metrics['inter_v_composite']),
         'main_mean_composite': p0_metric_summaries['main']['inter_u_composite_mean'],
-        'main_mean_u_v_composite': p0_metric_summaries['main']['mean_u_v_composite_mean'],
         'anomaly_mean_composite': p0_metric_summaries['anomaly']['inter_u_composite_mean'],
-        'anomaly_mean_u_v_composite': p0_metric_summaries['anomaly']['mean_u_v_composite_mean'],
         'full_mean_composite': p0_metric_summaries['full']['inter_u_composite_mean'],
-        'full_mean_u_v_composite': p0_metric_summaries['full']['mean_u_v_composite_mean'],
         'test_score_select': test_selection_score['score'],
         'test_selection_metric': test_selection_score.get('selection_metric', 'N/A'),
         'corr_p5': tail_diagnostics['corr_p5'],
@@ -703,18 +595,8 @@ def main():
     if model_diagnostics_summary:
         additional_info.update(model_diagnostics_summary)
     if parameter_diagnostics:
-        additional_info['response_branch_param_l2'] = parameter_diagnostics.get('response_branch', {}).get('l2_norm', 'N/A')
-        additional_info['integration_pathway_param_l2'] = parameter_diagnostics.get('integration_pathway', {}).get('l2_norm', 'N/A')
-    context_residual_alphas = _get_context_residual_alphas(model)
-    print(
-        f"Context residual alphas: "
-        f"alpha_v={context_residual_alphas['alpha_v']:.6f}, "
-        f"alpha_u={context_residual_alphas['alpha_u']:.6f}"
-    )
-    additional_info['context_residual_alpha_v'] = context_residual_alphas['alpha_v']
-    additional_info['context_residual_alpha_u'] = context_residual_alphas['alpha_u']
-    if famo is not None:
-        additional_info['famo_final_weights'] = famo.get_weights()
+        additional_info['response_lstm_param_l2'] = parameter_diagnostics.get('response_lstm', {}).get('l2_norm', 'N/A')
+        additional_info['response_head_param_l2'] = parameter_diagnostics.get('response_head', {}).get('l2_norm', 'N/A')
     hp.save_to_txt(os.path.join(experiment_dir, 'hyperparameters.txt'), additional_info)
 
     fig1 = plot_training_history(history)
@@ -743,7 +625,6 @@ def main():
         worst_top_k=10,
         raw_ag=X_raw[test_idx],
         ranking_indices=hardest_order,
-        integration_method=hp.integration_method,
     )
 
     print(f'\nOutputs saved to: {experiment_dir}')
