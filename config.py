@@ -73,6 +73,8 @@ class HyperParameters:
         self.random_seed = 42
         self.log_interval_epochs = 10
         self.enable_model_diagnostics = True
+        self.teacher_forcing_full_epochs = 100
+        self.teacher_forcing_decay_end_epoch = 400
 
     def to_dict(self) -> Dict:
         """Return a serializable snapshot of the active hyperparameters."""
@@ -130,6 +132,8 @@ class HyperParameters:
             'random_seed': self.random_seed,
             'log_interval_epochs': self.log_interval_epochs,
             'enable_model_diagnostics': self.enable_model_diagnostics,
+            'teacher_forcing_full_epochs': self.teacher_forcing_full_epochs,
+            'teacher_forcing_decay_end_epoch': self.teacher_forcing_decay_end_epoch,
         }
 
     def save_to_txt(self, filepath: str, additional_info: Optional[Dict] = None):
@@ -200,6 +204,8 @@ class HyperParameters:
                 'random_seed',
                 'log_interval_epochs',
                 'enable_model_diagnostics',
+                'teacher_forcing_full_epochs',
+                'teacher_forcing_decay_end_epoch',
             ]),
         ]
 

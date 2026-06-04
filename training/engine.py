@@ -66,6 +66,7 @@ class MSPhyLSTMTrainer:
         train_loader: DataLoader,
         optimizer: torch.optim.Optimizer,
         epoch: int = 0,
+        teacher_forcing_ratio: float = 0.0,
     ) -> Dict[str, float]:
         """Run one training epoch and return averaged scalar logs."""
 
@@ -93,7 +94,12 @@ class MSPhyLSTMTrainer:
                 sample_weight = sample_weight.to(self.device, non_blocking=self.non_blocking)
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = self.model(ag, physics_state=physics_state)
+            outputs = self.model(
+                ag,
+                physics_state=physics_state,
+                target_u=targets['inter_u'],
+                teacher_forcing_ratio=teacher_forcing_ratio,
+            )
             loss, loss_dict = self.loss_fn(
                 outputs,
                 targets,

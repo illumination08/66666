@@ -286,7 +286,7 @@ class MSPhyLSTM(nn.Module):
             dropout=dropout if int(lstm_num_layers) > 1 else 0.0,
         )
         self.response_head = _build_ffn(
-            input_dim=int(lstm_hidden_size),
+            input_dim=int(lstm_hidden_size) + self.n_floors,
             hidden_dim=int(response_ffn_hidden_dim),
             output_dim=self.n_floors,
             dropout=dropout,
@@ -319,30 +319,65 @@ class MSPhyLSTM(nn.Module):
         lstm_output, _ = self.response_lstm(lstm_input)
         return lstm_output
 
-    def _run_response_lstm_segmented(self, lstm_input: Tensor) -> Tensor:
-        """Run each window through all LSTM layers before carrying state forward."""
+    def _build_head_input(self, lstm_output: Tensor, base_u: Tensor) -> Tensor:
+        """Append the active displacement base to each time step before the FFN."""
+
+        base_context = base_u.expand(-1, lstm_output.shape[1], -1)
+        return torch.cat([lstm_output, base_context], dim=-1)
+
+    def _predict_segmented_displacement(
+        self,
+        lstm_input: Tensor,
+        target_u: Tensor | None = None,
+        teacher_forcing_ratio: float = 0.0,
+    ) -> tuple[Tensor, Tensor]:
+        """Predict absolute displacement through window-wise residual reconstruction."""
 
         lstm_input = self.lstm_input_norm(lstm_input)
-        outputs = []
+        lstm_outputs = []
+        displacement_outputs = []
         state: tuple[Tensor, Tensor] | None = None
-        for start, end in _iter_time_slices(
+        teacher_forcing_ratio = min(1.0, max(0.0, float(teacher_forcing_ratio)))
+        if teacher_forcing_ratio > 0.0 and target_u is None:
+            raise ValueError('target_u is required when teacher_forcing_ratio > 0.')
+        base_u = torch.zeros(
+            lstm_input.shape[0],
+            1,
+            self.n_floors,
+            device=lstm_input.device,
+            dtype=lstm_input.dtype,
+        )
+        for window_idx, (start, end) in enumerate(_iter_time_slices(
             lstm_input.shape[1],
             self.segment_window_len,
             self.segment_stride,
-        ):
+        )):
             chunk = lstm_input[:, start:end, :]
             if state is None:
                 chunk_output, state = self.response_lstm(chunk)
             else:
                 chunk_output, state = self.response_lstm(chunk, state)
-            outputs.append(chunk_output)
+
+            residual_window = self.response_head(self._build_head_input(chunk_output, base_u))
+            u_window = base_u + residual_window
+
+            lstm_outputs.append(chunk_output)
+            displacement_outputs.append(u_window)
+            pred_base = u_window[:, -1:, :].detach()
+            if teacher_forcing_ratio > 0.0:
+                true_base = target_u[:, end - 1:end, :].to(device=pred_base.device, dtype=pred_base.dtype)
+                base_u = teacher_forcing_ratio * true_base + (1.0 - teacher_forcing_ratio) * pred_base
+            else:
+                base_u = pred_base
             state = None if self.segment_state_mode == 'independent' else _detach_lstm_state(state)
-        return torch.cat(outputs, dim=1)
+        return torch.cat(displacement_outputs, dim=1), torch.cat(lstm_outputs, dim=1)
 
     def forward(
         self,
         ag: Tensor,
         physics_state: Tensor | None = None,
+        target_u: Tensor | None = None,
+        teacher_forcing_ratio: float = 0.0,
         return_diagnostics: bool = False,
     ) -> dict[str, Tensor]:
         """Predict inter-story displacement; optionally return diagnostics."""
@@ -353,10 +388,21 @@ class MSPhyLSTM(nn.Module):
         event_feature = self.event_encoder(ag)
         lstm_input = self._build_lstm_input(event_feature, physics_state)
         if self.use_segmented_prediction:
-            lstm_output = self._run_response_lstm_segmented(lstm_input)
+            inter_u, lstm_output = self._predict_segmented_displacement(
+                lstm_input,
+                target_u=target_u,
+                teacher_forcing_ratio=teacher_forcing_ratio,
+            )
         else:
             lstm_output = self._run_response_lstm(lstm_input)
-        inter_u = self.response_head(lstm_output)
+            base_u = torch.zeros(
+                lstm_output.shape[0],
+                1,
+                self.n_floors,
+                device=lstm_output.device,
+                dtype=lstm_output.dtype,
+            )
+            inter_u = self.response_head(self._build_head_input(lstm_output, base_u))
 
         outputs = {
             'inter_u': inter_u,

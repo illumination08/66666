@@ -1,4 +1,5 @@
 import os
+import math
 import time
 
 import matplotlib.pyplot as plt
@@ -60,6 +61,21 @@ def _get_current_lr(optimizer: torch.optim.Optimizer) -> float:
     return float(optimizer.param_groups[0]['lr'])
 
 
+def _get_teacher_forcing_ratio(epoch: int, hp: HyperParameters) -> float:
+    """Cosine schedule for window-base teacher forcing."""
+
+    full_epochs = int(hp.teacher_forcing_full_epochs)
+    decay_end_epoch = int(hp.teacher_forcing_decay_end_epoch)
+    if epoch < full_epochs:
+        return 1.0
+    if epoch >= decay_end_epoch:
+        return 0.0
+    if decay_end_epoch <= full_epochs:
+        return 0.0
+    progress = (epoch - full_epochs) / float(decay_end_epoch - full_epochs)
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
 def _build_epoch_log(
     *,
     epoch: int,
@@ -71,6 +87,7 @@ def _build_epoch_log(
     best_val_select_score: float,
     avg_epoch_time: float,
     lr: float,
+    teacher_forcing_ratio: float,
 ) -> str:
     parts = [
         f'Epoch {epoch}/{total_epochs}',
@@ -80,6 +97,7 @@ def _build_epoch_log(
         f'Best={_resolve_validation_loss(best_val_loss)}',
         f'ValScore={_resolve_validation_score(val_select_score)}',
         f'BestScore={_resolve_validation_score(best_val_select_score)}',
+        f'TF={teacher_forcing_ratio:.3f}',
         f'AvgEpochTime={avg_epoch_time:.2f}s',
         f'LR={lr:.2e}',
     ]
@@ -372,6 +390,7 @@ def main():
         'val_main_score': [],
         'val_hard_cluster_score': [],
         'val_hardest_k_score': [],
+        'teacher_forcing_ratio': [],
     }
     for key in trainer.grad_module_map:
         history[key] = []
@@ -387,7 +406,13 @@ def main():
         sync_cuda_if_needed(device)
         epoch_start = time.perf_counter()
 
-        train_losses = trainer.train_epoch(train_loader, optimizer, epoch=epoch)
+        teacher_forcing_ratio = _get_teacher_forcing_ratio(epoch, hp)
+        train_losses = trainer.train_epoch(
+            train_loader,
+            optimizer,
+            epoch=epoch,
+            teacher_forcing_ratio=teacher_forcing_ratio,
+        )
         val_losses = trainer.validate(val_loader, epoch=epoch)
         val_selection_score = _evaluate_selection_score(
             model=model,
@@ -409,6 +434,7 @@ def main():
         history['val_main_score'].append(val_selection_score['main_overall_score'])
         history['val_hard_cluster_score'].append(val_selection_score['hard_cluster_score'])
         history['val_hardest_k_score'].append(val_selection_score['hardest_k_score'])
+        history['teacher_forcing_ratio'].append(teacher_forcing_ratio)
         for key in trainer.grad_module_map:
             history[key].append(train_losses.get(key, 0.0))
 
@@ -438,6 +464,7 @@ def main():
                 best_val_select_score=best_val_select_score,
                 avg_epoch_time=avg_epoch_time,
                 lr=current_lr,
+                teacher_forcing_ratio=teacher_forcing_ratio,
             ))
 
     print('\nTraining completed!')
@@ -562,6 +589,8 @@ def main():
         'segment_window_len': hp.segment_window_len,
         'segment_stride': hp.segment_stride,
         'segment_state_mode': hp.segment_state_mode,
+        'teacher_forcing_full_epochs': hp.teacher_forcing_full_epochs,
+        'teacher_forcing_decay_end_epoch': hp.teacher_forcing_decay_end_epoch,
         'hard_cluster_loss_weight': hp.hard_cluster_loss_weight,
         'target_normalization': 'inter_u none',
         'trainable_parameters': trainable_params,
