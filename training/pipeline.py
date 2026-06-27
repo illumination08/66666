@@ -1,5 +1,4 @@
 import os
-import math
 import time
 
 import matplotlib.pyplot as plt
@@ -8,7 +7,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from config import HyperParameters
-from losses.physics_loss import EnhancedPhysicsLoss
+from losses.displacement_loss import DisplacementLoss
 from models.ms_phylstm import MSPhyLSTM
 from training.data import (
     MRFDataset,
@@ -61,21 +60,6 @@ def _get_current_lr(optimizer: torch.optim.Optimizer) -> float:
     return float(optimizer.param_groups[0]['lr'])
 
 
-def _get_teacher_forcing_ratio(epoch: int, hp: HyperParameters) -> float:
-    """Cosine schedule for window-base teacher forcing."""
-
-    full_epochs = int(hp.teacher_forcing_full_epochs)
-    decay_end_epoch = int(hp.teacher_forcing_decay_end_epoch)
-    if epoch < full_epochs:
-        return 1.0
-    if epoch >= decay_end_epoch:
-        return 0.0
-    if decay_end_epoch <= full_epochs:
-        return 0.0
-    progress = (epoch - full_epochs) / float(decay_end_epoch - full_epochs)
-    return 0.5 * (1.0 + math.cos(math.pi * progress))
-
-
 def _build_epoch_log(
     *,
     epoch: int,
@@ -87,7 +71,6 @@ def _build_epoch_log(
     best_val_select_score: float,
     avg_epoch_time: float,
     lr: float,
-    teacher_forcing_ratio: float,
 ) -> str:
     parts = [
         f'Epoch {epoch}/{total_epochs}',
@@ -97,7 +80,6 @@ def _build_epoch_log(
         f'Best={_resolve_validation_loss(best_val_loss)}',
         f'ValScore={_resolve_validation_score(val_select_score)}',
         f'BestScore={_resolve_validation_score(best_val_select_score)}',
-        f'TF={teacher_forcing_ratio:.3f}',
         f'AvgEpochTime={avg_epoch_time:.2f}s',
         f'LR={lr:.2e}',
     ]
@@ -328,7 +310,6 @@ def main():
     )
 
     model = MSPhyLSTM(
-        dt=hp.dt,
         n_floors=hp.n_dof,
         event_local_dim=hp.event_local_dim,
         event_global_dim=hp.event_global_dim,
@@ -345,10 +326,6 @@ def main():
         lstm_hidden_size=hp.lstm_hidden_size,
         lstm_num_layers=hp.lstm_num_layers,
         response_ffn_hidden_dim=hp.response_ffn_hidden_dim,
-        use_segmented_prediction=hp.use_segmented_prediction,
-        segment_window_len=hp.segment_window_len,
-        segment_stride=hp.segment_stride,
-        segment_state_mode=hp.segment_state_mode,
         dropout=hp.model_dropout,
         activation=hp.model_activation,
     ).to(device)
@@ -357,7 +334,7 @@ def main():
     trainable_params = sum(param.numel() for param in model.parameters() if param.requires_grad)
     print(f'Model parameters: {total_params:,} (trainable: {trainable_params:,})')
 
-    loss_fn = EnhancedPhysicsLoss(
+    loss_fn = DisplacementLoss(
         lambda_inter_u=hp.loss_inter_u_weight,
         use_freq_loss=hp.enable_freq_loss,
         lambda_freq_inter_u=hp.loss_freq_inter_u_weight,
@@ -390,7 +367,6 @@ def main():
         'val_main_score': [],
         'val_hard_cluster_score': [],
         'val_hardest_k_score': [],
-        'teacher_forcing_ratio': [],
     }
     for key in trainer.grad_module_map:
         history[key] = []
@@ -406,12 +382,10 @@ def main():
         sync_cuda_if_needed(device)
         epoch_start = time.perf_counter()
 
-        teacher_forcing_ratio = _get_teacher_forcing_ratio(epoch, hp)
         train_losses = trainer.train_epoch(
             train_loader,
             optimizer,
             epoch=epoch,
-            teacher_forcing_ratio=teacher_forcing_ratio,
         )
         val_losses = trainer.validate(val_loader, epoch=epoch)
         val_selection_score = _evaluate_selection_score(
@@ -434,7 +408,6 @@ def main():
         history['val_main_score'].append(val_selection_score['main_overall_score'])
         history['val_hard_cluster_score'].append(val_selection_score['hard_cluster_score'])
         history['val_hardest_k_score'].append(val_selection_score['hardest_k_score'])
-        history['teacher_forcing_ratio'].append(teacher_forcing_ratio)
         for key in trainer.grad_module_map:
             history[key].append(train_losses.get(key, 0.0))
 
@@ -464,7 +437,6 @@ def main():
                 best_val_select_score=best_val_select_score,
                 avg_epoch_time=avg_epoch_time,
                 lr=current_lr,
-                teacher_forcing_ratio=teacher_forcing_ratio,
             ))
 
     print('\nTraining completed!')
@@ -585,12 +557,6 @@ def main():
 
     additional_info = {
         'model_mode': 'ms_phylstm_event_physics_lstm_ffn',
-        'use_segmented_prediction': hp.use_segmented_prediction,
-        'segment_window_len': hp.segment_window_len,
-        'segment_stride': hp.segment_stride,
-        'segment_state_mode': hp.segment_state_mode,
-        'teacher_forcing_full_epochs': hp.teacher_forcing_full_epochs,
-        'teacher_forcing_decay_end_epoch': hp.teacher_forcing_decay_end_epoch,
         'hard_cluster_loss_weight': hp.hard_cluster_loss_weight,
         'target_normalization': 'inter_u none',
         'trainable_parameters': trainable_params,

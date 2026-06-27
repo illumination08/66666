@@ -40,11 +40,6 @@ class HyperParameters:
         self.lstm_num_layers = 2
         self.response_ffn_hidden_dim = 128
 
-        self.use_segmented_prediction = True
-        self.segment_window_len = 512
-        self.segment_stride = 512
-        self.segment_state_mode = 'carry_detached'
-        
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
 
@@ -73,8 +68,6 @@ class HyperParameters:
         self.random_seed = 42
         self.log_interval_epochs = 10
         self.enable_model_diagnostics = True
-        self.teacher_forcing_full_epochs = 100
-        self.teacher_forcing_decay_end_epoch = 400
 
     def to_dict(self) -> Dict:
         """Return a serializable snapshot of the active hyperparameters."""
@@ -108,10 +101,6 @@ class HyperParameters:
             'lstm_hidden_size': self.lstm_hidden_size,
             'lstm_num_layers': self.lstm_num_layers,
             'response_ffn_hidden_dim': self.response_ffn_hidden_dim,
-            'use_segmented_prediction': self.use_segmented_prediction,
-            'segment_window_len': self.segment_window_len,
-            'segment_stride': self.segment_stride,
-            'segment_state_mode': self.segment_state_mode,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
@@ -132,8 +121,6 @@ class HyperParameters:
             'random_seed': self.random_seed,
             'log_interval_epochs': self.log_interval_epochs,
             'enable_model_diagnostics': self.enable_model_diagnostics,
-            'teacher_forcing_full_epochs': self.teacher_forcing_full_epochs,
-            'teacher_forcing_decay_end_epoch': self.teacher_forcing_decay_end_epoch,
         }
 
     def save_to_txt(self, filepath: str, additional_info: Optional[Dict] = None):
@@ -176,10 +163,6 @@ class HyperParameters:
                 'lstm_hidden_size',
                 'lstm_num_layers',
                 'response_ffn_hidden_dim',
-                'use_segmented_prediction',
-                'segment_window_len',
-                'segment_stride',
-                'segment_state_mode',
                 'model_dropout',
                 'model_activation',
             ]),
@@ -204,8 +187,6 @@ class HyperParameters:
                 'random_seed',
                 'log_interval_epochs',
                 'enable_model_diagnostics',
-                'teacher_forcing_full_epochs',
-                'teacher_forcing_decay_end_epoch',
             ]),
         ]
 

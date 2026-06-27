@@ -33,32 +33,6 @@ def _pad_for_patch(x: Tensor, patch_len: int, stride: int) -> tuple[Tensor, int]
     return x_padded, seq_len
 
 
-def _iter_time_slices(seq_len: int, window_len: int, stride: int) -> list[tuple[int, int]]:
-    """Build non-overlapping or strided time slices that cover the full sequence."""
-
-    if window_len <= 0:
-        raise ValueError(f'window_len must be positive, got {window_len}.')
-    if stride <= 0:
-        raise ValueError(f'stride must be positive, got {stride}.')
-
-    slices: list[tuple[int, int]] = []
-    start = 0
-    while start < seq_len:
-        end = min(start + window_len, seq_len)
-        slices.append((start, end))
-        if end >= seq_len:
-            break
-        start += stride
-    return slices
-
-
-def _detach_lstm_state(state: tuple[Tensor, Tensor]) -> tuple[Tensor, Tensor]:
-    """Carry LSTM state values across windows while cutting cross-window gradients."""
-
-    h, c = state
-    return h.detach(), c.detach()
-
-
 def _build_ffn(
     input_dim: int,
     hidden_dim: int,
@@ -211,7 +185,6 @@ class MSPhyLSTM(nn.Module):
         self,
         *,
         n_floors: int,
-        dt: float,
         event_local_dim: int,
         event_global_dim: int,
         event_raw_dim: int,
@@ -227,28 +200,15 @@ class MSPhyLSTM(nn.Module):
         lstm_hidden_size: int,
         lstm_num_layers: int,
         response_ffn_hidden_dim: int,
-        use_segmented_prediction: bool = False,
-        segment_window_len: int = 512,
-        segment_stride: int = 512,
-        segment_state_mode: str = 'carry_detached',
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
         super().__init__()
         self.n_floors = int(n_floors)
-        self.dt = float(dt)
         self.event_dim = int(event_local_dim + event_global_dim + event_raw_dim)
         self.physics_state_dim = int(physics_state_dim)
         self.physics_state_proj_dim = int(physics_state_proj_dim)
         self.use_physics_state = self.physics_state_dim > 0 and self.physics_state_proj_dim > 0
-        self.use_segmented_prediction = bool(use_segmented_prediction)
-        self.segment_window_len = int(segment_window_len)
-        self.segment_stride = int(segment_stride)
-        self.segment_state_mode = str(segment_state_mode)
-        if self.segment_state_mode not in {'carry_detached', 'independent'}:
-            raise ValueError(f'Unsupported segment_state_mode: {self.segment_state_mode}')
-        if self.use_segmented_prediction and self.segment_stride != self.segment_window_len:
-            raise ValueError('Segmented prediction currently supports non-overlapping windows only.')
 
         self.event_encoder = EventEncoder(
             local_dim=event_local_dim,
@@ -286,7 +246,7 @@ class MSPhyLSTM(nn.Module):
             dropout=dropout if int(lstm_num_layers) > 1 else 0.0,
         )
         self.response_head = _build_ffn(
-            input_dim=int(lstm_hidden_size) + self.n_floors,
+            input_dim=int(lstm_hidden_size),
             hidden_dim=int(response_ffn_hidden_dim),
             output_dim=self.n_floors,
             dropout=dropout,
@@ -319,65 +279,10 @@ class MSPhyLSTM(nn.Module):
         lstm_output, _ = self.response_lstm(lstm_input)
         return lstm_output
 
-    def _build_head_input(self, lstm_output: Tensor, base_u: Tensor) -> Tensor:
-        """Append the active displacement base to each time step before the FFN."""
-
-        base_context = base_u.expand(-1, lstm_output.shape[1], -1)
-        return torch.cat([lstm_output, base_context], dim=-1)
-
-    def _predict_segmented_displacement(
-        self,
-        lstm_input: Tensor,
-        target_u: Tensor | None = None,
-        teacher_forcing_ratio: float = 0.0,
-    ) -> tuple[Tensor, Tensor]:
-        """Predict absolute displacement through window-wise residual reconstruction."""
-
-        lstm_input = self.lstm_input_norm(lstm_input)
-        lstm_outputs = []
-        displacement_outputs = []
-        state: tuple[Tensor, Tensor] | None = None
-        teacher_forcing_ratio = min(1.0, max(0.0, float(teacher_forcing_ratio)))
-        if teacher_forcing_ratio > 0.0 and target_u is None:
-            raise ValueError('target_u is required when teacher_forcing_ratio > 0.')
-        base_u = torch.zeros(
-            lstm_input.shape[0],
-            1,
-            self.n_floors,
-            device=lstm_input.device,
-            dtype=lstm_input.dtype,
-        )
-        for window_idx, (start, end) in enumerate(_iter_time_slices(
-            lstm_input.shape[1],
-            self.segment_window_len,
-            self.segment_stride,
-        )):
-            chunk = lstm_input[:, start:end, :]
-            if state is None:
-                chunk_output, state = self.response_lstm(chunk)
-            else:
-                chunk_output, state = self.response_lstm(chunk, state)
-
-            residual_window = self.response_head(self._build_head_input(chunk_output, base_u))
-            u_window = base_u + residual_window
-
-            lstm_outputs.append(chunk_output)
-            displacement_outputs.append(u_window)
-            pred_base = u_window[:, -1:, :].detach()
-            if teacher_forcing_ratio > 0.0:
-                true_base = target_u[:, end - 1:end, :].to(device=pred_base.device, dtype=pred_base.dtype)
-                base_u = teacher_forcing_ratio * true_base + (1.0 - teacher_forcing_ratio) * pred_base
-            else:
-                base_u = pred_base
-            state = None if self.segment_state_mode == 'independent' else _detach_lstm_state(state)
-        return torch.cat(displacement_outputs, dim=1), torch.cat(lstm_outputs, dim=1)
-
     def forward(
         self,
         ag: Tensor,
         physics_state: Tensor | None = None,
-        target_u: Tensor | None = None,
-        teacher_forcing_ratio: float = 0.0,
         return_diagnostics: bool = False,
     ) -> dict[str, Tensor]:
         """Predict inter-story displacement; optionally return diagnostics."""
@@ -387,22 +292,8 @@ class MSPhyLSTM(nn.Module):
 
         event_feature = self.event_encoder(ag)
         lstm_input = self._build_lstm_input(event_feature, physics_state)
-        if self.use_segmented_prediction:
-            inter_u, lstm_output = self._predict_segmented_displacement(
-                lstm_input,
-                target_u=target_u,
-                teacher_forcing_ratio=teacher_forcing_ratio,
-            )
-        else:
-            lstm_output = self._run_response_lstm(lstm_input)
-            base_u = torch.zeros(
-                lstm_output.shape[0],
-                1,
-                self.n_floors,
-                device=lstm_output.device,
-                dtype=lstm_output.dtype,
-            )
-            inter_u = self.response_head(self._build_head_input(lstm_output, base_u))
+        lstm_output = self._run_response_lstm(lstm_input)
+        inter_u = self.response_head(lstm_output)
 
         outputs = {
             'inter_u': inter_u,

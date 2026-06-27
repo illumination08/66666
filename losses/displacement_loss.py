@@ -8,9 +8,11 @@ import torch.nn.functional as F
 
 from losses.freq_loss import FrequencyDomainLoss
 
+__all__ = ['DisplacementLoss']
 
-class EnhancedPhysicsLoss(nn.Module):
-    """Displacement-only data and optional frequency-domain loss."""
+
+class DisplacementLoss(nn.Module):
+    """Displacement reconstruction loss with optional frequency-domain matching."""
 
     def __init__(
         self,
@@ -115,14 +117,9 @@ class EnhancedPhysicsLoss(nn.Module):
         self,
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
-        ag: torch.Tensor,
-        epoch: int = 0,
-        is_collocation: bool = False,
         sample_weight: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute the weighted displacement-only total loss."""
-
-        del ag, epoch, is_collocation
 
         component_losses = self._compute_floorwise_losses(outputs, targets, sample_weight=sample_weight)
         floor_losses = (

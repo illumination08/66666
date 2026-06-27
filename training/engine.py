@@ -3,7 +3,7 @@ from typing import Dict
 import torch
 from torch.utils.data import DataLoader
 
-from losses.physics_loss import EnhancedPhysicsLoss
+from losses.displacement_loss import DisplacementLoss
 from models.ms_phylstm import MSPhyLSTM
 
 
@@ -20,7 +20,7 @@ class MSPhyLSTMTrainer:
     def __init__(
         self,
         model: MSPhyLSTM,
-        loss_fn: EnhancedPhysicsLoss,
+        loss_fn: DisplacementLoss,
         device: str = 'cuda' if torch.cuda.is_available() else 'cpu',
     ):
         self.model = model.to(device)
@@ -66,7 +66,6 @@ class MSPhyLSTMTrainer:
         train_loader: DataLoader,
         optimizer: torch.optim.Optimizer,
         epoch: int = 0,
-        teacher_forcing_ratio: float = 0.0,
     ) -> Dict[str, float]:
         """Run one training epoch and return averaged scalar logs."""
 
@@ -94,17 +93,10 @@ class MSPhyLSTMTrainer:
                 sample_weight = sample_weight.to(self.device, non_blocking=self.non_blocking)
 
             optimizer.zero_grad(set_to_none=True)
-            outputs = self.model(
-                ag,
-                physics_state=physics_state,
-                target_u=targets['inter_u'],
-                teacher_forcing_ratio=teacher_forcing_ratio,
-            )
+            outputs = self.model(ag, physics_state=physics_state)
             loss, loss_dict = self.loss_fn(
                 outputs,
                 targets,
-                ag,
-                epoch=epoch,
                 sample_weight=sample_weight,
             )
 
@@ -151,8 +143,6 @@ class MSPhyLSTMTrainer:
                 _, loss_dict = self.loss_fn(
                     outputs,
                     targets,
-                    ag,
-                    epoch=epoch,
                     sample_weight=sample_weight,
                 )
 

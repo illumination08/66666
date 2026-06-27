@@ -1,3 +1,9 @@
-"""损失函数：物理约束损失、频域损失、结构频率引导损失"""
-from losses.physics_loss import EnhancedPhysicsLoss
+"""Loss functions for displacement and frequency-domain objectives."""
+
+from losses.displacement_loss import DisplacementLoss
 from losses.freq_loss import FrequencyDomainLoss
+
+__all__ = [
+    'DisplacementLoss',
+    'FrequencyDomainLoss',
+]
