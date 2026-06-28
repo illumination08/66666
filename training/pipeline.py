@@ -16,7 +16,7 @@ from training.data import (
     load_cluster_assignments,
     load_mrf_data,
 )
-from training.engine import MSPhyLSTMTrainer, sync_cuda_if_needed
+from training.engine import MSPhyLSTMTrainer, resolve_device, sync_device_if_needed
 from training.evaluation import (
     build_cluster_metric_groups,
     build_p0_metric_groups,
@@ -199,10 +199,11 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = resolve_device()
     print(f'Using device: {device}')
     print(f'Default torch dtype: {torch.get_default_dtype()}')
     print(f'TF32 enabled: {torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32}')
+    print(f'MPS available: {hasattr(torch.backends, "mps") and torch.backends.mps.is_available()}')
 
     data = load_mrf_data(hp.data_path)
     print(
@@ -377,7 +378,7 @@ def main():
 
     print(f'\nStarting training ({total_epochs} total epochs)...')
     for epoch in range(total_epochs):
-        sync_cuda_if_needed(device)
+        sync_device_if_needed(device)
         epoch_start = time.perf_counter()
 
         train_losses = trainer.train_epoch(
@@ -417,7 +418,7 @@ def main():
             best_val_selection_score_parts = val_selection_score.copy()
             torch.save(model.state_dict(), best_model_path)
 
-        sync_cuda_if_needed(device)
+        sync_device_if_needed(device)
         epoch_duration = time.perf_counter() - epoch_start
         epoch_durations.append(epoch_duration)
         history['epoch_time'].append(epoch_duration)

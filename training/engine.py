@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Dict, Optional
 
 import torch
 from torch.utils.data import DataLoader
@@ -7,11 +7,29 @@ from losses.displacement_loss import DisplacementLoss
 from models.ms_phylstm import MSPhyLSTM
 
 
-def sync_cuda_if_needed(device: str) -> None:
-    """Synchronize CUDA before wall-clock timing when running on GPU."""
+def resolve_device() -> str:
+    """Choose the fastest available training device."""
+
+    if torch.cuda.is_available():
+        return 'cuda'
+    if hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def sync_device_if_needed(device: str) -> None:
+    """Synchronize accelerator work before wall-clock timing."""
 
     if isinstance(device, str) and device.startswith('cuda') and torch.cuda.is_available():
         torch.cuda.synchronize()
+    elif device == 'mps' and hasattr(torch, 'mps') and torch.backends.mps.is_available():
+        torch.mps.synchronize()
+
+
+def sync_cuda_if_needed(device: str) -> None:
+    """Backward-compatible wrapper for older imports."""
+
+    sync_device_if_needed(device)
 
 
 class MSPhyLSTMTrainer:
@@ -21,8 +39,10 @@ class MSPhyLSTMTrainer:
         self,
         model: MSPhyLSTM,
         loss_fn: DisplacementLoss,
-        device: str = 'cuda' if torch.cuda.is_available() else 'cpu',
+        device: Optional[str] = None,
     ):
+        if device is None:
+            device = resolve_device()
         self.model = model.to(device)
         self.loss_fn = loss_fn.to(device)
         self.device = device
