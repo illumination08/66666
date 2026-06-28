@@ -234,11 +234,17 @@ class MSPhyLSTM(nn.Module):
         use_slow_state_branch: bool = False,
         slow_state_dim: int = 16,
         use_physics_state_in_fast: bool = False,
+        response_output_mode: str = 'direct',
+        response_dt: float = 0.02,
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
         super().__init__()
         self.n_floors = int(n_floors)
+        self.response_output_mode = str(response_output_mode)
+        if self.response_output_mode not in {'direct', 'velocity_integral'}:
+            raise ValueError(f'Unsupported response_output_mode: {self.response_output_mode}')
+        self.response_dt = float(response_dt)
         self.event_dim = int(event_local_dim + event_global_dim + event_raw_dim)
         self.physics_state_dim = int(physics_state_dim)
         self.physics_state_proj_dim = int(physics_state_proj_dim)
@@ -309,6 +315,24 @@ class MSPhyLSTM(nn.Module):
             dropout=dropout,
             activation=activation,
         )
+        if self.response_output_mode == 'velocity_integral':
+            nn.init.zeros_(self.response_head[-1].weight)
+            nn.init.zeros_(self.response_head[-1].bias)
+
+    def _build_response_outputs(self, decoder_input: Tensor) -> dict[str, Tensor]:
+        """Convert decoder features into displacement, optionally through velocity integration."""
+
+        response = self.response_head(decoder_input)
+        if self.response_output_mode == 'direct':
+            return {'inter_u': response}
+
+        zeros = torch.zeros_like(response[:, :1, :])
+        integrated = torch.cumsum(response[:, 1:, :] * self.response_dt, dim=1)
+        inter_u = torch.cat([zeros, integrated], dim=1)
+        return {
+            'inter_u': inter_u,
+            'inter_u_velocity': response,
+        }
 
     def _build_phys_feature(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor | None:
         """Project physics-state features for the slow branch and optional old fast input."""
@@ -377,11 +401,7 @@ class MSPhyLSTM(nn.Module):
         lstm_input = self._build_lstm_input(event_feature, phys_feature)
         h_fast = self._run_response_lstm(lstm_input)
         decoder_input, slow_state = self._build_decoder_input(h_fast, phys_feature)
-        inter_u = self.response_head(decoder_input)
-
-        outputs = {
-            'inter_u': inter_u,
-        }
+        outputs = self._build_response_outputs(decoder_input)
         if slow_state is not None:
             outputs['slow_state'] = slow_state
         if return_diagnostics:

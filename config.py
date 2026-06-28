@@ -42,6 +42,7 @@ class HyperParameters:
         self.use_slow_state_branch = True
         self.slow_state_dim = 16
         self.use_physics_state_in_fast = False
+        self.response_output_mode = 'velocity_integral'
 
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
@@ -58,6 +59,7 @@ class HyperParameters:
         self.freq_loss_type = 'MAE'
         self.freq_spectrum_type = 'complex'
         self.loss_slow_state_norm_weight = 0.001
+        self.loss_velocity_consistency_weight = 0.2
         self.hard_cluster_loss_weight = 1.2
 
         # Optimizer and scheduler.
@@ -106,6 +108,7 @@ class HyperParameters:
             'use_slow_state_branch': self.use_slow_state_branch,
             'slow_state_dim': self.slow_state_dim,
             'use_physics_state_in_fast': self.use_physics_state_in_fast,
+            'response_output_mode': self.response_output_mode,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
@@ -117,6 +120,7 @@ class HyperParameters:
             'freq_loss_type': self.freq_loss_type,
             'freq_spectrum_type': self.freq_spectrum_type,
             'loss_slow_state_norm_weight': self.loss_slow_state_norm_weight,
+            'loss_velocity_consistency_weight': self.loss_velocity_consistency_weight,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
@@ -170,6 +174,7 @@ class HyperParameters:
                 'use_slow_state_branch',
                 'slow_state_dim',
                 'use_physics_state_in_fast',
+                'response_output_mode',
                 'model_dropout',
                 'model_activation',
             ]),
@@ -185,6 +190,7 @@ class HyperParameters:
                 'freq_loss_type',
                 'freq_spectrum_type',
                 'loss_slow_state_norm_weight',
+                'loss_velocity_consistency_weight',
                 'hard_cluster_loss_weight',
             ]),
             ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),
