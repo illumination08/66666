@@ -17,6 +17,10 @@ from training.data import (
     load_mrf_data,
 )
 from training.engine import MSPhyLSTMTrainer, resolve_device, sync_device_if_needed
+from training.physics_oscillators import (
+    compute_oscillator_bank,
+    standardize_per_channel,
+)
 from training.evaluation import (
     build_cluster_metric_groups,
     build_p0_metric_groups,
@@ -226,9 +230,10 @@ def main():
             raise ValueError(
                 f'physics_state_tf shape {physics_state.shape} does not match input_tf shape {X_raw.shape}.'
             )
-        if physics_state.shape[-1] != hp.physics_state_dim:
+        if physics_state.shape[-1] != hp.physics_state_raw_dim:
             raise ValueError(
-                f'physics_state_tf last dim {physics_state.shape[-1]} != physics_state_dim {hp.physics_state_dim}.'
+                f'physics_state_tf last dim {physics_state.shape[-1]} != '
+                f'physics_state_raw_dim {hp.physics_state_raw_dim}.'
             )
         print(f'Physics state features enabled: {physics_state.shape}')
     else:
@@ -254,6 +259,29 @@ def main():
             'target_scale': np.ones(hp.n_dof, dtype=np.float64),
             'percentile': 100.0,
         }
+
+    if physics_state is not None and getattr(hp, 'use_oscillator_features', False):
+        osc_feats = compute_oscillator_bank(
+            ag=X[..., 0] if X.ndim == 3 else X,
+            dt=hp.dt,
+            freqs_hz=hp.oscillator_freqs_hz,
+            damping=hp.oscillator_damping,
+            include_velocity=hp.oscillator_include_velocity,
+        )
+        osc_feats = standardize_per_channel(osc_feats, train_idx)
+        physics_state = np.concatenate(
+            [physics_state.astype(np.float32), osc_feats], axis=-1
+        )
+        print(
+            f'Oscillator basis appended: +{osc_feats.shape[-1]} channels '
+            f'(freqs={list(hp.oscillator_freqs_hz)} Hz, zeta={hp.oscillator_damping}) '
+            f'-> physics_state {physics_state.shape}'
+        )
+        if physics_state.shape[-1] != hp.physics_state_dim:
+            raise ValueError(
+                f'assembled physics_state last dim {physics_state.shape[-1]} '
+                f'!= physics_state_dim {hp.physics_state_dim}.'
+            )
 
     train_sample_weights = _build_train_sample_weights(
         global_indices=train_idx,

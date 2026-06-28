@@ -13,8 +13,22 @@ class HyperParameters:
         self.use_input_normalization = True
         self.normalization_percentile = 95.0
         self.use_physics_state_features = True
-        self.physics_state_dim = 7
-        self.physics_state_proj_dim = 16
+        # Channels coming directly from the .mat physics_state_tf array.
+        self.physics_state_raw_dim = 7
+        # Damped-oscillator (modal free-vibration) basis appended in Python so
+        # the network keeps seeing a ringing signal in the free-vibration tail.
+        self.use_oscillator_features = True
+        self.oscillator_freqs_hz = (1.02, 2.0, 3.0, 5.0, 7.0)
+        self.oscillator_damping = 0.03
+        self.oscillator_include_velocity = True
+        n_osc_channels = (
+            len(self.oscillator_freqs_hz)
+            * (2 if self.oscillator_include_velocity else 1)
+            if self.use_oscillator_features
+            else 0
+        )
+        self.physics_state_dim = self.physics_state_raw_dim + n_osc_channels
+        self.physics_state_proj_dim = 24
         self.cluster_assignment_path = 'data1/clustered_split_assignments.csv'
         self.anomaly_global_indices = (215, 284)
         self.hard_cluster_ids = (4, 5)
@@ -41,7 +55,9 @@ class HyperParameters:
         self.response_ffn_hidden_dim = 128
         self.use_slow_state_branch = True
         self.slow_state_dim = 16
-        self.use_physics_state_in_fast = False
+        # Feed physics-state (incl. oscillator basis) into the fast LSTM so the
+        # tail ringing reaches both the LSTM and the decoder.
+        self.use_physics_state_in_fast = True
 
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
@@ -81,8 +97,13 @@ class HyperParameters:
             'use_input_normalization': self.use_input_normalization,
             'normalization_percentile': self.normalization_percentile,
             'use_physics_state_features': self.use_physics_state_features,
+            'physics_state_raw_dim': self.physics_state_raw_dim,
             'physics_state_dim': self.physics_state_dim,
             'physics_state_proj_dim': self.physics_state_proj_dim,
+            'use_oscillator_features': self.use_oscillator_features,
+            'oscillator_freqs_hz': self.oscillator_freqs_hz,
+            'oscillator_damping': self.oscillator_damping,
+            'oscillator_include_velocity': self.oscillator_include_velocity,
             'cluster_assignment_path': self.cluster_assignment_path,
             'anomaly_global_indices': self.anomaly_global_indices,
             'hard_cluster_ids': self.hard_cluster_ids,
@@ -141,8 +162,13 @@ class HyperParameters:
                 'use_input_normalization',
                 'normalization_percentile',
                 'use_physics_state_features',
+                'physics_state_raw_dim',
                 'physics_state_dim',
                 'physics_state_proj_dim',
+                'use_oscillator_features',
+                'oscillator_freqs_hz',
+                'oscillator_damping',
+                'oscillator_include_velocity',
                 'cluster_assignment_path',
                 'anomaly_global_indices',
                 'hard_cluster_ids',
