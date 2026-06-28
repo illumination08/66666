@@ -22,12 +22,16 @@ class DisplacementLoss(nn.Module):
         freq_loss_type: str = 'MAE',
         freq_spectrum_type: str = 'complex',
         lambda_slow_state_norm: float = 0.0,
+        lambda_velocity_consistency: float = 0.0,
+        dt: float = 0.02,
     ) -> None:
         super().__init__()
         self.lambda_inter_u = float(lambda_inter_u)
         self.use_freq_loss = bool(use_freq_loss)
         self.lambda_freq_inter_u = float(lambda_freq_inter_u)
         self.lambda_slow_state_norm = float(lambda_slow_state_norm)
+        self.lambda_velocity_consistency = float(lambda_velocity_consistency)
+        self.dt = float(dt)
 
         if self.use_freq_loss:
             self.freq_loss_fn = FrequencyDomainLoss(
@@ -136,6 +140,26 @@ class DisplacementLoss(nn.Module):
             'slow_state_norm': self._weighted_mean(per_sample_norm, weights),
         }
 
+    def _compute_velocity_loss(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        sample_weight: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Supervise stateful response heads with finite-difference target velocity."""
+
+        pred_velocity = outputs.get('inter_u_velocity')
+        pred_u = outputs['inter_u']
+        if pred_velocity is None or self.lambda_velocity_consistency <= 0.0:
+            return pred_u.new_tensor(0.0)
+
+        true_u = targets['inter_u']
+        true_velocity = torch.zeros_like(true_u)
+        true_velocity[:, 1:, :] = (true_u[:, 1:, :] - true_u[:, :-1, :]) / self.dt
+        weights = self._prepare_sample_weight(sample_weight, pred_velocity)
+        velocity_per_sample = F.mse_loss(pred_velocity, true_velocity, reduction='none').mean(dim=(1, 2))
+        return self._weighted_mean(velocity_per_sample, weights)
+
     def forward(
         self,
         outputs: Dict[str, torch.Tensor],
@@ -150,13 +174,17 @@ class DisplacementLoss(nn.Module):
             self.lambda_freq_inter_u * component_losses['freq_u']
         )
         regularization_losses = self._compute_regularization_losses(outputs, sample_weight=sample_weight)
+        velocity_loss = self._compute_velocity_loss(outputs, targets, sample_weight=sample_weight)
         total_loss = (
             floor_losses.mean() +
-            self.lambda_slow_state_norm * regularization_losses['slow_state_norm']
+            self.lambda_slow_state_norm * regularization_losses['slow_state_norm'] +
+            self.lambda_velocity_consistency * velocity_loss
         )
-        return total_loss, self._build_log_dict(
+        log_dict = self._build_log_dict(
             floor_losses=floor_losses,
             component_losses=component_losses,
             regularization_losses=regularization_losses,
             total_loss=total_loss,
         )
+        log_dict['loss_velocity_consistency'] = velocity_loss.item()
+        return total_loss, log_dict

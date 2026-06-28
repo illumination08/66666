@@ -94,6 +94,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_velocity_consistency': 0.0,
             'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
@@ -143,6 +144,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_velocity_consistency': 0.0,
             'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,

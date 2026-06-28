@@ -234,11 +234,17 @@ class MSPhyLSTM(nn.Module):
         use_slow_state_branch: bool = False,
         slow_state_dim: int = 16,
         use_physics_state_in_fast: bool = False,
+        response_output_mode: str = 'direct',
+        response_dt: float = 0.02,
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
         super().__init__()
         self.n_floors = int(n_floors)
+        self.response_output_mode = str(response_output_mode)
+        if self.response_output_mode not in {'direct', 'autoregressive_state'}:
+            raise ValueError(f'Unsupported response_output_mode: {self.response_output_mode}')
+        self.response_dt = float(response_dt)
         self.event_dim = int(event_local_dim + event_global_dim + event_raw_dim)
         self.physics_state_dim = int(physics_state_dim)
         self.physics_state_proj_dim = int(physics_state_proj_dim)
@@ -309,6 +315,50 @@ class MSPhyLSTM(nn.Module):
             dropout=dropout,
             activation=activation,
         )
+        self.state_head = None
+        if self.response_output_mode == 'autoregressive_state':
+            self.state_head = _build_ffn(
+                input_dim=response_input_dim + 2 * self.n_floors,
+                hidden_dim=int(response_ffn_hidden_dim),
+                output_dim=2 * self.n_floors,
+                dropout=dropout,
+                activation=activation,
+            )
+            nn.init.zeros_(self.state_head[-1].weight)
+            nn.init.zeros_(self.state_head[-1].bias)
+
+    def _run_autoregressive_state_head(self, decoder_input: Tensor) -> dict[str, Tensor]:
+        """Roll response state forward with previous predicted displacement and velocity."""
+
+        if self.state_head is None:
+            raise RuntimeError('state_head is required for autoregressive_state mode.')
+
+        batch_size, steps, _ = decoder_input.shape
+        u_prev = decoder_input.new_zeros(batch_size, self.n_floors)
+        v_prev = decoder_input.new_zeros(batch_size, self.n_floors)
+        u_values = []
+        v_values = []
+
+        for step_idx in range(steps):
+            state_input = torch.cat([decoder_input[:, step_idx, :], u_prev, v_prev], dim=-1)
+            delta = self.state_head(state_input)
+            delta_u, delta_v = torch.chunk(delta, chunks=2, dim=-1)
+            v_prev = v_prev + delta_v
+            u_prev = u_prev + self.response_dt * v_prev + delta_u
+            u_values.append(u_prev)
+            v_values.append(v_prev)
+
+        return {
+            'inter_u': torch.stack(u_values, dim=1),
+            'inter_u_velocity': torch.stack(v_values, dim=1),
+        }
+
+    def _build_response_outputs(self, decoder_input: Tensor) -> dict[str, Tensor]:
+        """Convert decoder features into response predictions."""
+
+        if self.response_output_mode == 'direct':
+            return {'inter_u': self.response_head(decoder_input)}
+        return self._run_autoregressive_state_head(decoder_input)
 
     def _build_phys_feature(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor | None:
         """Project physics-state features for the slow branch and optional old fast input."""
@@ -377,11 +427,7 @@ class MSPhyLSTM(nn.Module):
         lstm_input = self._build_lstm_input(event_feature, phys_feature)
         h_fast = self._run_response_lstm(lstm_input)
         decoder_input, slow_state = self._build_decoder_input(h_fast, phys_feature)
-        inter_u = self.response_head(decoder_input)
-
-        outputs = {
-            'inter_u': inter_u,
-        }
+        outputs = self._build_response_outputs(decoder_input)
         if slow_state is not None:
             outputs['slow_state'] = slow_state
         if return_diagnostics:
