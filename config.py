@@ -68,7 +68,7 @@ class HyperParameters:
         # Training loop and evaluation diagnostics.
         self.num_epochs = 600
         self.random_seed = 42
-        self.log_interval_epochs = 10
+        self.log_interval_epochs = 1
         self.enable_model_diagnostics = True
 
     def to_dict(self) -> Dict:
