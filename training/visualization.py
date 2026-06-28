@@ -19,6 +19,8 @@ def plot_training_history(history: Dict) -> plt.Figure:
 
     axes[0, 1].semilogy(history['loss_inter_u'], label='inter_u')
     axes[0, 1].semilogy(history['loss_freq_inter_u'], label='freq_u')
+    if 'loss_tail_inter_u' in history:
+        axes[0, 1].semilogy(history['loss_tail_inter_u'], label='tail_u')
     if 'loss_slow_state_norm' in history:
         axes[0, 1].semilogy(history['loss_slow_state_norm'], label='slow norm')
     if 'floor_loss_mean' in history:

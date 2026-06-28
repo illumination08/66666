@@ -41,7 +41,7 @@ class HyperParameters:
         self.response_ffn_hidden_dim = 128
         self.use_slow_state_branch = True
         self.slow_state_dim = 16
-        self.use_physics_state_in_fast = False
+        self.use_physics_state_in_fast = True
 
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
@@ -58,6 +58,7 @@ class HyperParameters:
         self.freq_loss_type = 'MAE'
         self.freq_spectrum_type = 'complex'
         self.loss_slow_state_norm_weight = 0.001
+        self.tail_loss_weight = 3.0
         self.hard_cluster_loss_weight = 1.2
 
         # Optimizer and scheduler.
@@ -117,6 +118,7 @@ class HyperParameters:
             'freq_loss_type': self.freq_loss_type,
             'freq_spectrum_type': self.freq_spectrum_type,
             'loss_slow_state_norm_weight': self.loss_slow_state_norm_weight,
+            'tail_loss_weight': self.tail_loss_weight,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
@@ -185,6 +187,7 @@ class HyperParameters:
                 'freq_loss_type',
                 'freq_spectrum_type',
                 'loss_slow_state_norm_weight',
+                'tail_loss_weight',
                 'hard_cluster_loss_weight',
             ]),
             ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),

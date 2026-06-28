@@ -22,12 +22,14 @@ class DisplacementLoss(nn.Module):
         freq_loss_type: str = 'MAE',
         freq_spectrum_type: str = 'complex',
         lambda_slow_state_norm: float = 0.0,
+        tail_loss_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.lambda_inter_u = float(lambda_inter_u)
         self.use_freq_loss = bool(use_freq_loss)
         self.lambda_freq_inter_u = float(lambda_freq_inter_u)
         self.lambda_slow_state_norm = float(lambda_slow_state_norm)
+        self.tail_loss_weight = float(tail_loss_weight)
 
         if self.use_freq_loss:
             self.freq_loss_fn = FrequencyDomainLoss(
@@ -57,6 +59,25 @@ class DisplacementLoss(nn.Module):
         weight_sum = torch.clamp(sample_weight.sum(), min=1e-12)
         return torch.sum(per_sample_loss * sample_weight) / weight_sum
 
+    def _build_time_weight(
+        self,
+        time_weight: Optional[torch.Tensor],
+        reference: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Broadcast optional tail-time weights to one response channel."""
+
+        if time_weight is None or self.tail_loss_weight <= 0.0:
+            return None
+        weight = time_weight.to(device=reference.device, dtype=reference.dtype)
+        if weight.dim() == 2:
+            weight = weight.unsqueeze(-1)
+        if weight.shape[:2] != reference.shape[:2]:
+            raise ValueError(
+                f'time_weight shape {tuple(weight.shape)} is incompatible with '
+                f'reference shape {tuple(reference.shape)}.'
+            )
+        return 1.0 + self.tail_loss_weight * weight
+
     def _freq_loss_per_sample(self, pred: torch.Tensor, true: torch.Tensor) -> torch.Tensor:
         """Compute per-sample spectrum loss without reducing across the batch."""
 
@@ -76,25 +97,39 @@ class DisplacementLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
         sample_weight: Optional[torch.Tensor] = None,
+        time_weight: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute one scalar displacement loss per floor."""
 
         pred_u = outputs['inter_u']
         true_u = targets['inter_u']
         weights = self._prepare_sample_weight(sample_weight, pred_u)
+        response_time_weight = self._build_time_weight(time_weight, pred_u)
 
         data_u_losses = []
         freq_u_losses = []
+        tail_u_losses = []
         for story_idx in range(pred_u.shape[-1]):
             pred_story = pred_u[:, :, story_idx:story_idx + 1]
             true_story = true_u[:, :, story_idx:story_idx + 1]
-            data_per_sample = F.mse_loss(pred_story, true_story, reduction='none').mean(dim=(1, 2))
+            squared_error = F.mse_loss(pred_story, true_story, reduction='none')
+            if response_time_weight is not None:
+                weighted_error = squared_error * response_time_weight
+                denom = torch.clamp(response_time_weight.sum(dim=(1, 2)), min=1e-12)
+                data_per_sample = weighted_error.sum(dim=(1, 2)) / denom
+                tail_mask = (response_time_weight > 1.0).to(dtype=pred_story.dtype)
+                tail_denom = torch.clamp(tail_mask.sum(dim=(1, 2)), min=1e-12)
+                tail_u_losses.append(self._weighted_mean((squared_error * tail_mask).sum(dim=(1, 2)) / tail_denom, weights))
+            else:
+                data_per_sample = squared_error.mean(dim=(1, 2))
+                tail_u_losses.append(pred_u.new_tensor(0.0))
             data_u_losses.append(self._weighted_mean(data_per_sample, weights))
             freq_u_losses.append(self._weighted_mean(self._freq_loss_per_sample(pred_story, true_story), weights))
 
         return {
             'data_u': torch.stack(data_u_losses, dim=0),
             'freq_u': torch.stack(freq_u_losses, dim=0),
+            'tail_u': torch.stack(tail_u_losses, dim=0),
         }
 
     def _build_log_dict(
@@ -109,6 +144,7 @@ class DisplacementLoss(nn.Module):
         log_dict = {
             'loss_inter_u': component_losses['data_u'].mean().item(),
             'loss_freq_inter_u': component_losses['freq_u'].mean().item(),
+            'loss_tail_inter_u': component_losses['tail_u'].mean().item(),
             'loss_slow_state_norm': regularization_losses['slow_state_norm'].item(),
             'floor_loss_mean': floor_losses.mean().item(),
             'total_loss': total_loss.item(),
@@ -141,10 +177,16 @@ class DisplacementLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
         sample_weight: Optional[torch.Tensor] = None,
+        time_weight: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute the weighted displacement-only total loss."""
 
-        component_losses = self._compute_floorwise_losses(outputs, targets, sample_weight=sample_weight)
+        component_losses = self._compute_floorwise_losses(
+            outputs,
+            targets,
+            sample_weight=sample_weight,
+            time_weight=time_weight,
+        )
         floor_losses = (
             self.lambda_inter_u * component_losses['data_u'] +
             self.lambda_freq_inter_u * component_losses['freq_u']

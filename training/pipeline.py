@@ -214,6 +214,7 @@ def main():
     X_raw = data['X']
     Y = data['Y']
     physics_state = data.get('physics_state')
+    tail_mask = data.get('tail_mask')
     train_idx = data['train_idx']
     val_idx = data['val_idx']
     test_idx = data['test_idx']
@@ -233,6 +234,13 @@ def main():
         print(f'Physics state features enabled: {physics_state.shape}')
     else:
         physics_state = None
+
+    if tail_mask is not None:
+        if tail_mask.shape != X_raw.shape:
+            raise ValueError(f'tail_mask_tf shape {tail_mask.shape} does not match input_tf shape {X_raw.shape}.')
+        print(f'Tail loss mask enabled: {tail_mask.shape}, weight={hp.tail_loss_weight:.2f}')
+    else:
+        print('Tail loss mask not found; tail weighting is disabled for this run.')
 
     cluster_ids_all = load_cluster_assignments(hp.cluster_assignment_path, n_samples=X_raw.shape[0])
     val_cluster_ids = cluster_ids_all[val_idx]
@@ -271,16 +279,19 @@ def main():
         Y[train_idx],
         sample_weight=train_sample_weights,
         physics_state=physics_state[train_idx] if physics_state is not None else None,
+        tail_mask=tail_mask[train_idx] if tail_mask is not None else None,
     )
     val_dataset = MRFDataset(
         X[val_idx],
         Y[val_idx],
         physics_state=physics_state[val_idx] if physics_state is not None else None,
+        tail_mask=tail_mask[val_idx] if tail_mask is not None else None,
     )
     test_dataset = MRFDataset(
         X[test_idx],
         Y[test_idx],
         physics_state=physics_state[test_idx] if physics_state is not None else None,
+        tail_mask=tail_mask[test_idx] if tail_mask is not None else None,
     )
 
     loader_kwargs = _build_dataloader_kwargs()
@@ -338,6 +349,7 @@ def main():
         freq_loss_type=hp.freq_loss_type,
         freq_spectrum_type=hp.freq_spectrum_type,
         lambda_slow_state_norm=hp.loss_slow_state_norm_weight,
+        tail_loss_weight=hp.tail_loss_weight if tail_mask is not None else 0.0,
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=hp.learning_rate)
@@ -359,6 +371,7 @@ def main():
         'val_loss': [],
         'loss_inter_u': [],
         'loss_freq_inter_u': [],
+        'loss_tail_inter_u': [],
         'loss_slow_state_norm': [],
         'floor_loss_mean': [],
         'epoch_time': [],
@@ -402,6 +415,7 @@ def main():
         history['val_loss'].append(val_losses['total_loss'])
         history['loss_inter_u'].append(train_losses['loss_inter_u'])
         history['loss_freq_inter_u'].append(train_losses.get('loss_freq_inter_u', 0.0))
+        history['loss_tail_inter_u'].append(train_losses.get('loss_tail_inter_u', 0.0))
         history['loss_slow_state_norm'].append(train_losses.get('loss_slow_state_norm', 0.0))
         history['floor_loss_mean'].append(train_losses.get('floor_loss_mean', 0.0))
         history['val_select_score'].append(val_selection_score['score'])

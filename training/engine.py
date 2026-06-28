@@ -94,6 +94,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_tail_inter_u': 0.0,
             'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
@@ -113,6 +114,9 @@ class MSPhyLSTMTrainer:
             sample_weight = batch.get('sample_weight')
             if sample_weight is not None:
                 sample_weight = sample_weight.to(self.device, non_blocking=self.non_blocking)
+            tail_mask = batch.get('tail_mask')
+            if tail_mask is not None:
+                tail_mask = tail_mask.to(self.device, non_blocking=self.non_blocking)
 
             optimizer.zero_grad(set_to_none=True)
             outputs = self.model(ag, physics_state=physics_state)
@@ -120,6 +124,7 @@ class MSPhyLSTMTrainer:
                 outputs,
                 targets,
                 sample_weight=sample_weight,
+                time_weight=tail_mask,
             )
 
             loss.backward()
@@ -143,6 +148,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_tail_inter_u': 0.0,
             'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
@@ -161,12 +167,16 @@ class MSPhyLSTMTrainer:
                 sample_weight = batch.get('sample_weight')
                 if sample_weight is not None:
                     sample_weight = sample_weight.to(self.device, non_blocking=self.non_blocking)
+                tail_mask = batch.get('tail_mask')
+                if tail_mask is not None:
+                    tail_mask = tail_mask.to(self.device, non_blocking=self.non_blocking)
 
                 outputs = self.model(ag, physics_state=physics_state)
                 _, loss_dict = self.loss_fn(
                     outputs,
                     targets,
                     sample_weight=sample_weight,
+                    time_weight=tail_mask,
                 )
 
                 for key in epoch_losses:

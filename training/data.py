@@ -17,6 +17,7 @@ class MRFDataset(Dataset):
         inter_u: np.ndarray,
         sample_weight: Optional[np.ndarray] = None,
         physics_state: Optional[np.ndarray] = None,
+        tail_mask: Optional[np.ndarray] = None,
     ):
         self.ag = torch.tensor(ag, dtype=torch.float32)
         if self.ag.dim() == 2:
@@ -25,6 +26,9 @@ class MRFDataset(Dataset):
         self.physics_state = None
         if physics_state is not None:
             self.physics_state = torch.tensor(physics_state, dtype=torch.float32)
+        self.tail_mask = None
+        if tail_mask is not None:
+            self.tail_mask = torch.tensor(tail_mask, dtype=torch.float32)
         if sample_weight is None:
             sample_weight = np.ones(self.ag.shape[0], dtype=np.float32)
         self.sample_weight = torch.tensor(sample_weight, dtype=torch.float32)
@@ -40,6 +44,8 @@ class MRFDataset(Dataset):
         }
         if self.physics_state is not None:
             item['physics_state'] = self.physics_state[idx]
+        if self.tail_mask is not None:
+            item['tail_mask'] = self.tail_mask[idx]
         return item
 
 
@@ -77,6 +83,9 @@ def load_mrf_data(filepath: str) -> Dict:
     physics_state = mat.get('physics_state_tf')
     if physics_state is not None:
         physics_state = physics_state.astype(np.float64)
+    tail_mask = mat.get('tail_mask_tf')
+    if tail_mask is not None:
+        tail_mask = tail_mask.astype(np.float64)
 
     train_raw = mat.get('trainInd')
     val_raw = mat.get('valInd')
@@ -106,6 +115,8 @@ def load_mrf_data(filepath: str) -> Dict:
     }
     if physics_state is not None:
         data['physics_state'] = physics_state
+    if tail_mask is not None:
+        data['tail_mask'] = tail_mask
     return data
 
 
