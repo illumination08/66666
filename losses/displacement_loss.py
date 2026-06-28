@@ -21,11 +21,13 @@ class DisplacementLoss(nn.Module):
         lambda_freq_inter_u: float = 4.0,
         freq_loss_type: str = 'MAE',
         freq_spectrum_type: str = 'complex',
+        lambda_slow_state_norm: float = 0.0,
     ) -> None:
         super().__init__()
         self.lambda_inter_u = float(lambda_inter_u)
         self.use_freq_loss = bool(use_freq_loss)
         self.lambda_freq_inter_u = float(lambda_freq_inter_u)
+        self.lambda_slow_state_norm = float(lambda_slow_state_norm)
 
         if self.use_freq_loss:
             self.freq_loss_fn = FrequencyDomainLoss(
@@ -99,6 +101,7 @@ class DisplacementLoss(nn.Module):
         self,
         floor_losses: torch.Tensor,
         component_losses: Dict[str, torch.Tensor],
+        regularization_losses: Dict[str, torch.Tensor],
         total_loss: torch.Tensor,
     ) -> Dict[str, float]:
         """Convert tensor losses into flat scalar logs."""
@@ -106,12 +109,32 @@ class DisplacementLoss(nn.Module):
         log_dict = {
             'loss_inter_u': component_losses['data_u'].mean().item(),
             'loss_freq_inter_u': component_losses['freq_u'].mean().item(),
+            'loss_slow_state_norm': regularization_losses['slow_state_norm'].item(),
             'floor_loss_mean': floor_losses.mean().item(),
             'total_loss': total_loss.item(),
         }
         for floor_idx in range(floor_losses.shape[0]):
             log_dict[f'floor{floor_idx + 1}_loss'] = floor_losses[floor_idx].item()
         return log_dict
+
+    def _compute_regularization_losses(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        sample_weight: Optional[torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        """Compute optional regularization terms for model-internal states."""
+
+        pred_u = outputs['inter_u']
+        zero = pred_u.new_tensor(0.0)
+        slow_state = outputs.get('slow_state')
+        if slow_state is None or self.lambda_slow_state_norm <= 0.0:
+            return {'slow_state_norm': zero}
+
+        weights = self._prepare_sample_weight(sample_weight, slow_state)
+        per_sample_norm = torch.mean(slow_state ** 2, dim=(1, 2))
+        return {
+            'slow_state_norm': self._weighted_mean(per_sample_norm, weights),
+        }
 
     def forward(
         self,
@@ -126,9 +149,14 @@ class DisplacementLoss(nn.Module):
             self.lambda_inter_u * component_losses['data_u'] +
             self.lambda_freq_inter_u * component_losses['freq_u']
         )
-        total_loss = floor_losses.mean()
+        regularization_losses = self._compute_regularization_losses(outputs, sample_weight=sample_weight)
+        total_loss = (
+            floor_losses.mean() +
+            self.lambda_slow_state_norm * regularization_losses['slow_state_norm']
+        )
         return total_loss, self._build_log_dict(
             floor_losses=floor_losses,
             component_losses=component_losses,
+            regularization_losses=regularization_losses,
             total_loss=total_loss,
         )

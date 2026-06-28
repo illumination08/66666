@@ -74,7 +74,7 @@ def _build_epoch_log(
 ) -> str:
     parts = [
         f'Epoch {epoch}/{total_epochs}',
-        'Mode=ms_phylstm_event_physics_lstm_ffn',
+        'Mode=ms_phylstm_fast_slow_state',
         f'TrainLoss={train_loss:.4e}',
         f'ValLoss={val_loss:.4e}',
         f'Best={_resolve_validation_loss(best_val_loss)}',
@@ -93,6 +93,7 @@ def _summarize_model_parameter_stats(model: MSPhyLSTM) -> dict[str, dict[str, fl
         ('event_encoder', getattr(model, 'event_encoder', None)),
         ('physics_state_proj', getattr(model, 'physics_state_proj', None)),
         ('response_lstm', getattr(model, 'response_lstm', None)),
+        ('slow_state_branch', getattr(model, 'slow_state_branch', None)),
         ('response_head', getattr(model, 'response_head', None)),
     ]
 
@@ -130,17 +131,10 @@ def _save_parameter_diagnostics(summary: dict[str, dict[str, float]], save_path:
         f.write('\n'.join(lines) + '\n')
 
 
-def _build_dataloader_kwargs(hp: HyperParameters) -> dict:
-    """Build DataLoader kwargs with optional persistent workers."""
+def _build_dataloader_kwargs() -> dict:
+    """Build shared DataLoader kwargs."""
 
-    num_workers = max(0, int(hp.loader_num_workers))
-    kwargs = {
-        'pin_memory': torch.cuda.is_available(),
-        'num_workers': num_workers,
-    }
-    if num_workers > 0:
-        kwargs['persistent_workers'] = bool(hp.loader_persistent_workers)
-    return kwargs
+    return {'pin_memory': torch.cuda.is_available()}
 
 
 def _build_train_sample_weights(
@@ -209,7 +203,6 @@ def main():
     print(f'Using device: {device}')
     print(f'Default torch dtype: {torch.get_default_dtype()}')
     print(f'TF32 enabled: {torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32}')
-    print(f'DataLoader workers: {hp.loader_num_workers}')
 
     data = load_mrf_data(hp.data_path)
     print(
@@ -289,7 +282,7 @@ def main():
         physics_state=physics_state[test_idx] if physics_state is not None else None,
     )
 
-    loader_kwargs = _build_dataloader_kwargs(hp)
+    loader_kwargs = _build_dataloader_kwargs()
     train_loader = DataLoader(
         train_dataset,
         batch_size=hp.train_batch_size,
@@ -326,6 +319,9 @@ def main():
         lstm_hidden_size=hp.lstm_hidden_size,
         lstm_num_layers=hp.lstm_num_layers,
         response_ffn_hidden_dim=hp.response_ffn_hidden_dim,
+        use_slow_state_branch=hp.use_slow_state_branch,
+        slow_state_dim=hp.slow_state_dim,
+        use_physics_state_in_fast=hp.use_physics_state_in_fast,
         dropout=hp.model_dropout,
         activation=hp.model_activation,
     ).to(device)
@@ -340,6 +336,7 @@ def main():
         lambda_freq_inter_u=hp.loss_freq_inter_u_weight,
         freq_loss_type=hp.freq_loss_type,
         freq_spectrum_type=hp.freq_spectrum_type,
+        lambda_slow_state_norm=hp.loss_slow_state_norm_weight,
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=hp.learning_rate)
@@ -361,6 +358,7 @@ def main():
         'val_loss': [],
         'loss_inter_u': [],
         'loss_freq_inter_u': [],
+        'loss_slow_state_norm': [],
         'floor_loss_mean': [],
         'epoch_time': [],
         'val_select_score': [],
@@ -403,6 +401,7 @@ def main():
         history['val_loss'].append(val_losses['total_loss'])
         history['loss_inter_u'].append(train_losses['loss_inter_u'])
         history['loss_freq_inter_u'].append(train_losses.get('loss_freq_inter_u', 0.0))
+        history['loss_slow_state_norm'].append(train_losses.get('loss_slow_state_norm', 0.0))
         history['floor_loss_mean'].append(train_losses.get('floor_loss_mean', 0.0))
         history['val_select_score'].append(val_selection_score['score'])
         history['val_main_score'].append(val_selection_score['main_overall_score'])
@@ -556,11 +555,16 @@ def main():
     print(f"  Inter-story Drift Composite: {np.mean(all_metrics['inter_u_composite']):.4f}")
 
     additional_info = {
-        'model_mode': 'ms_phylstm_event_physics_lstm_ffn',
+        'model_mode': 'ms_phylstm_fast_slow_state',
+        'use_slow_state_branch': hp.use_slow_state_branch,
+        'slow_state_dim': hp.slow_state_dim,
+        'use_physics_state_in_fast': hp.use_physics_state_in_fast,
+        'loss_slow_state_norm_weight': hp.loss_slow_state_norm_weight,
         'hard_cluster_loss_weight': hp.hard_cluster_loss_weight,
         'target_normalization': 'inter_u none',
         'trainable_parameters': trainable_params,
         'final_train_loss': history['train_loss'][-1],
+        'final_slow_state_norm_loss': history['loss_slow_state_norm'][-1],
         'best_val_loss': best_val_loss,
         'best_val_select_score': best_val_select_score,
         'best_val_main_overall_score': best_val_selection_score_parts.get('main_overall_score', 'N/A'),
@@ -591,6 +595,7 @@ def main():
         additional_info.update(model_diagnostics_summary)
     if parameter_diagnostics:
         additional_info['response_lstm_param_l2'] = parameter_diagnostics.get('response_lstm', {}).get('l2_norm', 'N/A')
+        additional_info['slow_state_branch_param_l2'] = parameter_diagnostics.get('slow_state_branch', {}).get('l2_norm', 'N/A')
         additional_info['response_head_param_l2'] = parameter_diagnostics.get('response_head', {}).get('l2_norm', 'N/A')
     hp.save_to_txt(os.path.join(experiment_dir, 'hyperparameters.txt'), additional_info)
 

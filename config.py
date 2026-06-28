@@ -39,6 +39,9 @@ class HyperParameters:
         self.lstm_hidden_size = 128
         self.lstm_num_layers = 2
         self.response_ffn_hidden_dim = 128
+        self.use_slow_state_branch = True
+        self.slow_state_dim = 16
+        self.use_physics_state_in_fast = False
 
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
@@ -47,8 +50,6 @@ class HyperParameters:
         self.train_batch_size = 10
         self.val_batch_size = 48
         self.test_batch_size = 50
-        self.loader_num_workers = 2
-        self.loader_persistent_workers = True
 
         # Loss terms and task balancing.
         self.loss_inter_u_weight = 1.0
@@ -56,6 +57,7 @@ class HyperParameters:
         self.loss_freq_inter_u_weight = 5.0
         self.freq_loss_type = 'MAE'
         self.freq_spectrum_type = 'complex'
+        self.loss_slow_state_norm_weight = 0.001
         self.hard_cluster_loss_weight = 1.2
 
         # Optimizer and scheduler.
@@ -101,18 +103,20 @@ class HyperParameters:
             'lstm_hidden_size': self.lstm_hidden_size,
             'lstm_num_layers': self.lstm_num_layers,
             'response_ffn_hidden_dim': self.response_ffn_hidden_dim,
+            'use_slow_state_branch': self.use_slow_state_branch,
+            'slow_state_dim': self.slow_state_dim,
+            'use_physics_state_in_fast': self.use_physics_state_in_fast,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
             'val_batch_size': self.val_batch_size,
             'test_batch_size': self.test_batch_size,
-            'loader_num_workers': self.loader_num_workers,
-            'loader_persistent_workers': self.loader_persistent_workers,
             'loss_inter_u_weight': self.loss_inter_u_weight,
             'enable_freq_loss': self.enable_freq_loss,
             'loss_freq_inter_u_weight': self.loss_freq_inter_u_weight,
             'freq_loss_type': self.freq_loss_type,
             'freq_spectrum_type': self.freq_spectrum_type,
+            'loss_slow_state_norm_weight': self.loss_slow_state_norm_weight,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
@@ -163,6 +167,9 @@ class HyperParameters:
                 'lstm_hidden_size',
                 'lstm_num_layers',
                 'response_ffn_hidden_dim',
+                'use_slow_state_branch',
+                'slow_state_dim',
+                'use_physics_state_in_fast',
                 'model_dropout',
                 'model_activation',
             ]),
@@ -170,8 +177,6 @@ class HyperParameters:
                 'train_batch_size',
                 'val_batch_size',
                 'test_batch_size',
-                'loader_num_workers',
-                'loader_persistent_workers',
             ]),
             ('Loss', [
                 'loss_inter_u_weight',
@@ -179,6 +184,7 @@ class HyperParameters:
                 'loss_freq_inter_u_weight',
                 'freq_loss_type',
                 'freq_spectrum_type',
+                'loss_slow_state_norm_weight',
                 'hard_cluster_loss_weight',
             ]),
             ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),

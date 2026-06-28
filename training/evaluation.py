@@ -52,9 +52,12 @@ def _collect_batch_model_diagnostics(
 ) -> None:
     """Collect model-internal feature magnitudes for diagnostics exports."""
 
-    for key in ['event_feature', 'lstm_input', 'lstm_output']:
+    for key in ['event_feature', 'phys_feature', 'lstm_input', 'lstm_output', 'decoder_input', 'slow_state']:
         if key in outputs:
             _append_diag_array(store, f'{key}_rms', _rms_reduce(outputs[key]).unsqueeze(-1))
+    if 'slow_state' in outputs and outputs['slow_state'].shape[1] > 1:
+        slow_diff = outputs['slow_state'][:, 1:] - outputs['slow_state'][:, :-1]
+        _append_diag_array(store, 'slow_state_diff_rms', _rms_reduce(slow_diff).unsqueeze(-1))
 
 
 def evaluate_predictions(

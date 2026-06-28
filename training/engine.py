@@ -37,6 +37,7 @@ class MSPhyLSTMTrainer:
         for key, modules in [
             ('grad_event_encoder', [getattr(self.model, 'event_encoder', None)]),
             ('grad_response_lstm', [getattr(self.model, 'response_lstm', None)]),
+            ('grad_slow_state_branch', [getattr(self.model, 'slow_state_branch', None)]),
             ('grad_response_head', [getattr(self.model, 'response_head', None)]),
         ]:
             valid_modules = [module for module in modules if module is not None]
@@ -73,6 +74,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
         }
@@ -121,6 +123,7 @@ class MSPhyLSTMTrainer:
         epoch_losses = {
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
+            'loss_slow_state_norm': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
         }

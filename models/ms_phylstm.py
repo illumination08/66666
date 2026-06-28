@@ -178,6 +178,37 @@ class EventEncoder(nn.Module):
         return self.output_norm(torch.cat([local_feature, global_feature, raw_feature], dim=-1))
 
 
+class SlowStateBranch(nn.Module):
+    """Infer a bounded slow structural state from fast response and physics features."""
+
+    def __init__(
+        self,
+        *,
+        input_dim: int,
+        slow_state_dim: int,
+        dropout: float,
+    ) -> None:
+        super().__init__()
+        self.gru = nn.GRU(
+            input_size=int(input_dim),
+            hidden_size=int(slow_state_dim),
+            num_layers=1,
+            batch_first=True,
+        )
+        self.out = nn.Sequential(
+            nn.LayerNorm(int(slow_state_dim)),
+            nn.Dropout(dropout),
+            nn.Linear(int(slow_state_dim), int(slow_state_dim)),
+            nn.Tanh(),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Return a bounded slow state with shape [B, T, slow_state_dim]."""
+
+        h, _ = self.gru(x)
+        return self.out(h)
+
+
 class MSPhyLSTM(nn.Module):
     """Event/physics-state encoder, two-layer LSTM, and displacement head."""
 
@@ -200,6 +231,9 @@ class MSPhyLSTM(nn.Module):
         lstm_hidden_size: int,
         lstm_num_layers: int,
         response_ffn_hidden_dim: int,
+        use_slow_state_branch: bool = False,
+        slow_state_dim: int = 16,
+        use_physics_state_in_fast: bool = False,
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
@@ -209,6 +243,12 @@ class MSPhyLSTM(nn.Module):
         self.physics_state_dim = int(physics_state_dim)
         self.physics_state_proj_dim = int(physics_state_proj_dim)
         self.use_physics_state = self.physics_state_dim > 0 and self.physics_state_proj_dim > 0
+        self.use_physics_state_in_fast = bool(use_physics_state_in_fast) and self.use_physics_state
+        self.use_slow_state_branch = bool(use_slow_state_branch)
+        self.needs_phys_feature = self.use_physics_state and (
+            self.use_physics_state_in_fast or self.use_slow_state_branch
+        )
+        self.slow_state_dim = int(slow_state_dim)
 
         self.event_encoder = EventEncoder(
             local_dim=event_local_dim,
@@ -236,7 +276,9 @@ class MSPhyLSTM(nn.Module):
             self.physics_state_norm = None
             self.physics_state_proj = None
 
-        self.lstm_input_dim = self.event_dim + (self.physics_state_proj_dim if self.use_physics_state else 0)
+        self.lstm_input_dim = self.event_dim + (
+            self.physics_state_proj_dim if self.use_physics_state_in_fast else 0
+        )
         self.lstm_input_norm = nn.LayerNorm(self.lstm_input_dim)
         self.response_lstm = nn.LSTM(
             input_size=self.lstm_input_dim,
@@ -245,19 +287,34 @@ class MSPhyLSTM(nn.Module):
             batch_first=True,
             dropout=dropout if int(lstm_num_layers) > 1 else 0.0,
         )
+
+        if self.use_slow_state_branch:
+            slow_input_dim = int(lstm_hidden_size) + (
+                self.physics_state_proj_dim if self.use_physics_state else 0
+            )
+            self.slow_state_branch = SlowStateBranch(
+                input_dim=slow_input_dim,
+                slow_state_dim=self.slow_state_dim,
+                dropout=dropout,
+            )
+            response_input_dim = int(lstm_hidden_size) + self.slow_state_dim
+        else:
+            self.slow_state_branch = None
+            response_input_dim = int(lstm_hidden_size)
+
         self.response_head = _build_ffn(
-            input_dim=int(lstm_hidden_size),
+            input_dim=response_input_dim,
             hidden_dim=int(response_ffn_hidden_dim),
             output_dim=self.n_floors,
             dropout=dropout,
             activation=activation,
         )
 
-    def _build_lstm_input(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor:
-        """Join event features with optional physics-state features."""
+    def _build_phys_feature(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor | None:
+        """Project physics-state features for the slow branch and optional old fast input."""
 
-        if not self.use_physics_state:
-            return event_feature
+        if not self.needs_phys_feature:
+            return None
         if physics_state is None:
             raise ValueError('physics_state is required when physics-state features are enabled.')
         if physics_state.dim() != 3 or physics_state.shape[:2] != event_feature.shape[:2]:
@@ -269,8 +326,33 @@ class MSPhyLSTM(nn.Module):
             raise ValueError(
                 f'physics_state last dim {physics_state.shape[-1]} != {self.physics_state_dim}.'
             )
-        phys_feature = self.physics_state_proj(self.physics_state_norm(physics_state))
+        return self.physics_state_proj(self.physics_state_norm(physics_state))
+
+    def _build_lstm_input(self, event_feature: Tensor, phys_feature: Tensor | None) -> Tensor:
+        """Build the fast-branch input. Default keeps physics_state out of h_fast."""
+
+        if not self.use_physics_state_in_fast:
+            return event_feature
+        if phys_feature is None:
+            raise ValueError('phys_feature is required when use_physics_state_in_fast=True.')
         return torch.cat([event_feature, phys_feature], dim=-1)
+
+    def _build_decoder_input(
+        self,
+        h_fast: Tensor,
+        phys_feature: Tensor | None,
+    ) -> tuple[Tensor, Tensor | None]:
+        """Add slow_state to the decoder input when the slow branch is enabled."""
+
+        if self.slow_state_branch is None:
+            return h_fast, None
+
+        slow_parts = [h_fast]
+        if phys_feature is not None:
+            slow_parts.append(phys_feature)
+        slow_input = torch.cat(slow_parts, dim=-1)
+        slow_state = self.slow_state_branch(slow_input)
+        return torch.cat([h_fast, slow_state], dim=-1), slow_state
 
     def _run_response_lstm(self, lstm_input: Tensor) -> Tensor:
         """Run the full sequence through the two-layer response LSTM."""
@@ -291,17 +373,24 @@ class MSPhyLSTM(nn.Module):
             ag = ag.unsqueeze(-1)
 
         event_feature = self.event_encoder(ag)
-        lstm_input = self._build_lstm_input(event_feature, physics_state)
-        lstm_output = self._run_response_lstm(lstm_input)
-        inter_u = self.response_head(lstm_output)
+        phys_feature = self._build_phys_feature(event_feature, physics_state)
+        lstm_input = self._build_lstm_input(event_feature, phys_feature)
+        h_fast = self._run_response_lstm(lstm_input)
+        decoder_input, slow_state = self._build_decoder_input(h_fast, phys_feature)
+        inter_u = self.response_head(decoder_input)
 
         outputs = {
             'inter_u': inter_u,
         }
+        if slow_state is not None:
+            outputs['slow_state'] = slow_state
         if return_diagnostics:
             outputs.update({
                 'event_feature': event_feature,
                 'lstm_input': lstm_input,
-                'lstm_output': lstm_output,
+                'lstm_output': h_fast,
+                'decoder_input': decoder_input,
             })
+            if phys_feature is not None:
+                outputs['phys_feature'] = phys_feature
         return outputs
