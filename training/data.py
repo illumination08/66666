@@ -1,4 +1,5 @@
 import csv
+import os
 from typing import Dict, Optional
 
 import h5py
@@ -68,8 +69,13 @@ def apply_input_normalization(
     return (X / normalizer['input_scale']).astype(np.float64)
 
 
-def load_mrf_data(filepath: str) -> Dict:
-    """Load the MATLAB dataset and convert split indices to zero-based arrays."""
+def load_mrf_data(filepath: str, split_override_path: Optional[str] = None) -> Dict:
+    """Load the MATLAB dataset and convert split indices to zero-based arrays.
+
+    If ``split_override_path`` points to an existing .npz file containing
+    zero-based ``train_idx``/``val_idx``/``test_idx`` arrays, that split is used
+    instead of the trainInd/valInd/testInd stored in the .mat file.
+    """
 
     mat = mat73.loadmat(filepath)
     X = mat['input_tf'].astype(np.float64)
@@ -78,18 +84,24 @@ def load_mrf_data(filepath: str) -> Dict:
     if physics_state is not None:
         physics_state = physics_state.astype(np.float64)
 
-    train_raw = mat.get('trainInd')
-    val_raw = mat.get('valInd')
-    test_raw = mat.get('testInd')
-    if train_raw is None or val_raw is None or test_raw is None:
-        with h5py.File(filepath, 'r') as f:
-            train_raw = np.array(f['trainInd'])
-            val_raw = np.array(f['valInd'])
-            test_raw = np.array(f['testInd'])
+    if split_override_path and os.path.exists(split_override_path):
+        split = np.load(split_override_path)
+        train_idx = split['train_idx'].astype(np.int64)
+        val_idx = split['val_idx'].astype(np.int64)
+        test_idx = split['test_idx'].astype(np.int64)
+    else:
+        train_raw = mat.get('trainInd')
+        val_raw = mat.get('valInd')
+        test_raw = mat.get('testInd')
+        if train_raw is None or val_raw is None or test_raw is None:
+            with h5py.File(filepath, 'r') as f:
+                train_raw = np.array(f['trainInd'])
+                val_raw = np.array(f['valInd'])
+                test_raw = np.array(f['testInd'])
 
-    train_idx = np.asarray(train_raw).squeeze().astype(np.int64) - 1
-    val_idx = np.asarray(val_raw).squeeze().astype(np.int64) - 1
-    test_idx = np.asarray(test_raw).squeeze().astype(np.int64) - 1
+        train_idx = np.asarray(train_raw).squeeze().astype(np.int64) - 1
+        val_idx = np.asarray(val_raw).squeeze().astype(np.int64) - 1
+        test_idx = np.asarray(test_raw).squeeze().astype(np.int64) - 1
 
     dt = 0.02
     seq_len = X.shape[1]

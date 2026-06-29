@@ -16,6 +16,9 @@ class HyperParameters:
         self.physics_state_dim = 7
         self.physics_state_proj_dim = 16
         self.cluster_assignment_path = 'data1/clustered_split_assignments.csv'
+        # Optional override of the train/val/test split (zero-based .npz). When set
+        # and the file exists, replaces the trainInd/valInd/testInd from the .mat.
+        self.split_override_path = 'data1/balanced_split.npz'
         self.anomaly_global_indices = (215, 284)
         self.hard_cluster_ids = (4, 5)
         self.hardest_k = 10
@@ -84,6 +87,7 @@ class HyperParameters:
             'physics_state_dim': self.physics_state_dim,
             'physics_state_proj_dim': self.physics_state_proj_dim,
             'cluster_assignment_path': self.cluster_assignment_path,
+            'split_override_path': self.split_override_path,
             'anomaly_global_indices': self.anomaly_global_indices,
             'hard_cluster_ids': self.hard_cluster_ids,
             'hardest_k': self.hardest_k,
@@ -144,6 +148,7 @@ class HyperParameters:
                 'physics_state_dim',
                 'physics_state_proj_dim',
                 'cluster_assignment_path',
+                'split_override_path',
                 'anomaly_global_indices',
                 'hard_cluster_ids',
                 'hardest_k',

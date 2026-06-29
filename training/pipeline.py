@@ -205,10 +205,14 @@ def main():
     print(f'TF32 enabled: {torch.cuda.is_available() and torch.backends.cuda.matmul.allow_tf32}')
     print(f'MPS available: {hasattr(torch.backends, "mps") and torch.backends.mps.is_available()}')
 
-    data = load_mrf_data(hp.data_path)
+    data = load_mrf_data(hp.data_path, split_override_path=getattr(hp, 'split_override_path', None))
+    split_src = (hp.split_override_path
+                 if getattr(hp, 'split_override_path', None) and os.path.exists(hp.split_override_path)
+                 else 'mat:trainInd/valInd/testInd')
     print(
         f"Loaded: X={data['X'].shape}, Y={data['Y'].shape} | "
-        f"train={len(data['train_idx'])}, val={len(data['val_idx'])}, test={len(data['test_idx'])}"
+        f"train={len(data['train_idx'])}, val={len(data['val_idx'])}, test={len(data['test_idx'])} | "
+        f"split={split_src}"
     )
 
     X_raw = data['X']
