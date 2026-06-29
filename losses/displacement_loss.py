@@ -22,12 +22,16 @@ class DisplacementLoss(nn.Module):
         freq_loss_type: str = 'MAE',
         freq_spectrum_type: str = 'complex',
         lambda_slow_state_norm: float = 0.0,
+        lambda_tail_dc: float = 0.0,
+        tail_dc_fraction: float = 0.25,
     ) -> None:
         super().__init__()
         self.lambda_inter_u = float(lambda_inter_u)
         self.use_freq_loss = bool(use_freq_loss)
         self.lambda_freq_inter_u = float(lambda_freq_inter_u)
         self.lambda_slow_state_norm = float(lambda_slow_state_norm)
+        self.lambda_tail_dc = float(lambda_tail_dc)
+        self.tail_dc_fraction = float(tail_dc_fraction)
 
         if self.use_freq_loss:
             self.freq_loss_fn = FrequencyDomainLoss(
@@ -117,6 +121,36 @@ class DisplacementLoss(nn.Module):
             log_dict[f'floor{floor_idx + 1}_loss'] = floor_losses[floor_idx].item()
         return log_dict
 
+    def _compute_tail_dc_loss(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        sample_weight: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Penalize the mean (DC / residual-drift) error over the tail window.
+
+        The plain MSE and frequency losses are nearly blind to a persistent
+        offset in the free-vibration tail (it is a tiny squared term and a
+        single FFT bin). This term explicitly matches the tail-averaged value
+        per floor so the network is forced to reproduce residual displacement.
+        """
+
+        pred_u = outputs['inter_u']
+        true_u = targets['inter_u']
+        if self.lambda_tail_dc <= 0.0:
+            return pred_u.new_tensor(0.0)
+
+        seq_len = pred_u.shape[1]
+        tail_start = int(seq_len * (1.0 - self.tail_dc_fraction))
+        tail_start = min(max(tail_start, 0), seq_len - 1)
+
+        pred_tail_mean = pred_u[:, tail_start:, :].mean(dim=1)
+        true_tail_mean = true_u[:, tail_start:, :].mean(dim=1)
+        per_sample = ((pred_tail_mean - true_tail_mean) ** 2).mean(dim=1)
+
+        weights = self._prepare_sample_weight(sample_weight, pred_u)
+        return self._weighted_mean(per_sample, weights)
+
     def _compute_regularization_losses(
         self,
         outputs: Dict[str, torch.Tensor],
@@ -150,13 +184,17 @@ class DisplacementLoss(nn.Module):
             self.lambda_freq_inter_u * component_losses['freq_u']
         )
         regularization_losses = self._compute_regularization_losses(outputs, sample_weight=sample_weight)
+        tail_dc_loss = self._compute_tail_dc_loss(outputs, targets, sample_weight=sample_weight)
         total_loss = (
             floor_losses.mean() +
-            self.lambda_slow_state_norm * regularization_losses['slow_state_norm']
+            self.lambda_slow_state_norm * regularization_losses['slow_state_norm'] +
+            self.lambda_tail_dc * tail_dc_loss
         )
-        return total_loss, self._build_log_dict(
+        log_dict = self._build_log_dict(
             floor_losses=floor_losses,
             component_losses=component_losses,
             regularization_losses=regularization_losses,
             total_loss=total_loss,
         )
+        log_dict['loss_tail_dc'] = tail_dc_loss.item()
+        return total_loss, log_dict

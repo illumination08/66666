@@ -17,6 +17,10 @@ from training.data import (
     load_mrf_data,
 )
 from training.engine import MSPhyLSTMTrainer, resolve_device, sync_device_if_needed
+from training.signed_features import (
+    compute_signed_cumulative_features,
+    standardize_per_channel,
+)
 from training.evaluation import (
     build_cluster_metric_groups,
     build_p0_metric_groups,
@@ -226,9 +230,11 @@ def main():
             raise ValueError(
                 f'physics_state_tf shape {physics_state.shape} does not match input_tf shape {X_raw.shape}.'
             )
-        if physics_state.shape[-1] != hp.physics_state_dim:
+        raw_dim = getattr(hp, 'physics_state_raw_dim', hp.physics_state_dim)
+        if physics_state.shape[-1] != raw_dim:
             raise ValueError(
-                f'physics_state_tf last dim {physics_state.shape[-1]} != physics_state_dim {hp.physics_state_dim}.'
+                f'physics_state_tf last dim {physics_state.shape[-1]} != '
+                f'physics_state_raw_dim {raw_dim}.'
             )
         print(f'Physics state features enabled: {physics_state.shape}')
     else:
@@ -254,6 +260,26 @@ def main():
             'target_scale': np.ones(hp.n_dof, dtype=np.float64),
             'percentile': 100.0,
         }
+
+    if physics_state is not None and getattr(hp, 'use_signed_features', False):
+        signed_feats = compute_signed_cumulative_features(
+            ag=X[..., 0] if X.ndim == 3 else X,
+            dt=hp.dt,
+            feature_types=hp.signed_feature_types,
+        )
+        signed_feats = standardize_per_channel(signed_feats, train_idx)
+        physics_state = np.concatenate(
+            [physics_state.astype(np.float32), signed_feats], axis=-1
+        )
+        print(
+            f'Signed cumulative features appended: +{signed_feats.shape[-1]} channels '
+            f'({list(hp.signed_feature_types)}) -> physics_state {physics_state.shape}'
+        )
+        if physics_state.shape[-1] != hp.physics_state_dim:
+            raise ValueError(
+                f'assembled physics_state last dim {physics_state.shape[-1]} '
+                f'!= physics_state_dim {hp.physics_state_dim}.'
+            )
 
     train_sample_weights = _build_train_sample_weights(
         global_indices=train_idx,
@@ -338,6 +364,8 @@ def main():
         freq_loss_type=hp.freq_loss_type,
         freq_spectrum_type=hp.freq_spectrum_type,
         lambda_slow_state_norm=hp.loss_slow_state_norm_weight,
+        lambda_tail_dc=getattr(hp, 'loss_tail_dc_weight', 0.0),
+        tail_dc_fraction=getattr(hp, 'tail_dc_fraction', 0.25),
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=hp.learning_rate)
@@ -360,6 +388,7 @@ def main():
         'loss_inter_u': [],
         'loss_freq_inter_u': [],
         'loss_slow_state_norm': [],
+        'loss_tail_dc': [],
         'floor_loss_mean': [],
         'epoch_time': [],
         'val_select_score': [],
@@ -403,6 +432,7 @@ def main():
         history['loss_inter_u'].append(train_losses['loss_inter_u'])
         history['loss_freq_inter_u'].append(train_losses.get('loss_freq_inter_u', 0.0))
         history['loss_slow_state_norm'].append(train_losses.get('loss_slow_state_norm', 0.0))
+        history['loss_tail_dc'].append(train_losses.get('loss_tail_dc', 0.0))
         history['floor_loss_mean'].append(train_losses.get('floor_loss_mean', 0.0))
         history['val_select_score'].append(val_selection_score['score'])
         history['val_main_score'].append(val_selection_score['main_overall_score'])

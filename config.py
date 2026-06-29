@@ -13,7 +13,17 @@ class HyperParameters:
         self.use_input_normalization = True
         self.normalization_percentile = 95.0
         self.use_physics_state_features = True
-        self.physics_state_dim = 7
+        # Channels coming directly from the .mat physics_state_tf array.
+        self.physics_state_raw_dim = 7
+        # Signed cumulative ground-motion features appended in Python. Existing
+        # physics channels are all |ag|/ag**2 (sign-blind); these add directional
+        # history so the model can infer residual-drift sign in the tail.
+        self.use_signed_features = True
+        self.signed_feature_types = ('vel', 'disp')
+        n_signed_channels = (
+            len(self.signed_feature_types) if self.use_signed_features else 0
+        )
+        self.physics_state_dim = self.physics_state_raw_dim + n_signed_channels
         self.physics_state_proj_dim = 16
         self.cluster_assignment_path = 'data1/clustered_split_assignments.csv'
         self.anomaly_global_indices = (215, 284)
@@ -59,6 +69,10 @@ class HyperParameters:
         self.freq_spectrum_type = 'complex'
         self.loss_slow_state_norm_weight = 0.001
         self.hard_cluster_loss_weight = 1.2
+        # Tail DC (residual-drift) loss: explicitly match the tail-averaged
+        # displacement per floor, which MSE/freq losses are nearly blind to.
+        self.loss_tail_dc_weight = 20.0
+        self.tail_dc_fraction = 0.25
 
         # Optimizer and scheduler.
         self.learning_rate = 1e-3
@@ -81,8 +95,11 @@ class HyperParameters:
             'use_input_normalization': self.use_input_normalization,
             'normalization_percentile': self.normalization_percentile,
             'use_physics_state_features': self.use_physics_state_features,
+            'physics_state_raw_dim': self.physics_state_raw_dim,
             'physics_state_dim': self.physics_state_dim,
             'physics_state_proj_dim': self.physics_state_proj_dim,
+            'use_signed_features': self.use_signed_features,
+            'signed_feature_types': self.signed_feature_types,
             'cluster_assignment_path': self.cluster_assignment_path,
             'anomaly_global_indices': self.anomaly_global_indices,
             'hard_cluster_ids': self.hard_cluster_ids,
@@ -118,6 +135,8 @@ class HyperParameters:
             'freq_spectrum_type': self.freq_spectrum_type,
             'loss_slow_state_norm_weight': self.loss_slow_state_norm_weight,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
+            'loss_tail_dc_weight': self.loss_tail_dc_weight,
+            'tail_dc_fraction': self.tail_dc_fraction,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
             'scheduler_patience': self.scheduler_patience,
@@ -141,8 +160,11 @@ class HyperParameters:
                 'use_input_normalization',
                 'normalization_percentile',
                 'use_physics_state_features',
+                'physics_state_raw_dim',
                 'physics_state_dim',
                 'physics_state_proj_dim',
+                'use_signed_features',
+                'signed_feature_types',
                 'cluster_assignment_path',
                 'anomaly_global_indices',
                 'hard_cluster_ids',
@@ -186,6 +208,8 @@ class HyperParameters:
                 'freq_spectrum_type',
                 'loss_slow_state_norm_weight',
                 'hard_cluster_loss_weight',
+                'loss_tail_dc_weight',
+                'tail_dc_fraction',
             ]),
             ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),
             ('Training', [
