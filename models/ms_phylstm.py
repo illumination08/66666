@@ -234,6 +234,10 @@ class MSPhyLSTM(nn.Module):
         use_slow_state_branch: bool = False,
         slow_state_dim: int = 16,
         use_physics_state_in_fast: bool = False,
+        use_residual_head: bool = False,
+        residual_head_hidden: int = 64,
+        residual_energy_index: int = 6,
+        residual_gate_threshold: float = 0.85,
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
@@ -302,6 +306,7 @@ class MSPhyLSTM(nn.Module):
             self.slow_state_branch = None
             response_input_dim = int(lstm_hidden_size)
 
+        self.response_input_dim = int(response_input_dim)
         self.response_head = _build_ffn(
             input_dim=response_input_dim,
             hidden_dim=int(response_ffn_hidden_dim),
@@ -309,6 +314,29 @@ class MSPhyLSTM(nn.Module):
             dropout=dropout,
             activation=activation,
         )
+
+        # Gated residual-offset head: predicts one signed constant per floor from
+        # a global summary of the record, applied only in the free-vibration tail
+        # via an energy-progress gate. This decouples the permanent (DC) offset
+        # from the oscillatory waveform so optimizing it cannot distort the main
+        # shaking response.
+        self.use_residual_head = bool(use_residual_head)
+        self.residual_energy_index = int(residual_energy_index)
+        self.residual_gate_threshold = float(residual_gate_threshold)
+        if self.use_residual_head:
+            summary_dim = int(lstm_hidden_size) + 2 * self.response_input_dim
+            self.residual_head = nn.Sequential(
+                nn.LayerNorm(summary_dim),
+                nn.Linear(summary_dim, int(residual_head_hidden)),
+                get_activation_fn(activation),
+                nn.Dropout(dropout),
+                nn.Linear(int(residual_head_hidden), self.n_floors),
+            )
+            # Start near zero so the head does not perturb a good baseline early.
+            nn.init.zeros_(self.residual_head[-1].weight)
+            nn.init.zeros_(self.residual_head[-1].bias)
+        else:
+            self.residual_head = None
 
     def _build_phys_feature(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor | None:
         """Project physics-state features for the slow branch and optional old fast input."""
@@ -354,12 +382,40 @@ class MSPhyLSTM(nn.Module):
         slow_state = self.slow_state_branch(slow_input)
         return torch.cat([h_fast, slow_state], dim=-1), slow_state
 
-    def _run_response_lstm(self, lstm_input: Tensor) -> Tensor:
-        """Run the full sequence through the two-layer response LSTM."""
+    def _run_response_lstm(self, lstm_input: Tensor) -> tuple[Tensor, Tensor]:
+        """Run the full sequence through the response LSTM.
+
+        Returns the per-step output and the last-layer final hidden state, which
+        summarizes the whole causal history for the residual-offset head.
+        """
 
         lstm_input = self.lstm_input_norm(lstm_input)
-        lstm_output, _ = self.response_lstm(lstm_input)
-        return lstm_output
+        lstm_output, (h_n, _) = self.response_lstm(lstm_input)
+        return lstm_output, h_n[-1]
+
+    def _build_residual_offset(
+        self,
+        decoder_input: Tensor,
+        h_last: Tensor,
+        physics_state: Tensor | None,
+    ) -> tuple[Tensor, Tensor] | tuple[None, None]:
+        """Predict a per-floor permanent offset and its tail gate."""
+
+        if self.residual_head is None:
+            return None, None
+        if physics_state is None:
+            raise ValueError('physics_state is required when use_residual_head=True.')
+
+        summary = torch.cat(
+            [h_last, decoder_input.mean(dim=1), decoder_input[:, -1, :]],
+            dim=-1,
+        )
+        offset = self.residual_head(summary)  # [B, n_floors]
+
+        energy = physics_state[..., self.residual_energy_index]  # [B, T]
+        thr = self.residual_gate_threshold
+        gate = ((energy - thr) / max(1.0 - thr, 1e-6)).clamp(0.0, 1.0)  # [B, T]
+        return offset, gate
 
     def forward(
         self,
@@ -375,9 +431,13 @@ class MSPhyLSTM(nn.Module):
         event_feature = self.event_encoder(ag)
         phys_feature = self._build_phys_feature(event_feature, physics_state)
         lstm_input = self._build_lstm_input(event_feature, phys_feature)
-        h_fast = self._run_response_lstm(lstm_input)
+        h_fast, h_last = self._run_response_lstm(lstm_input)
         decoder_input, slow_state = self._build_decoder_input(h_fast, phys_feature)
         inter_u = self.response_head(decoder_input)
+
+        offset, gate = self._build_residual_offset(decoder_input, h_last, physics_state)
+        if offset is not None:
+            inter_u = inter_u + offset.unsqueeze(1) * gate.unsqueeze(-1)
 
         outputs = {
             'inter_u': inter_u,
@@ -393,4 +453,7 @@ class MSPhyLSTM(nn.Module):
             })
             if phys_feature is not None:
                 outputs['phys_feature'] = phys_feature
+            if offset is not None:
+                outputs['residual_offset'] = offset
+                outputs['residual_gate'] = gate
         return outputs

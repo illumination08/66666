@@ -51,6 +51,13 @@ class HyperParameters:
         self.response_ffn_hidden_dim = 128
         self.use_slow_state_branch = True
         self.slow_state_dim = 16
+        # Gated residual-offset head: a per-floor permanent offset applied only in
+        # the free-vibration tail via an energy-progress gate, decoupling the DC
+        # offset from the oscillatory waveform.
+        self.use_residual_head = True
+        self.residual_head_hidden = 64
+        self.residual_energy_index = 6  # f7 = normalized cumulative energy in physics_state
+        self.residual_gate_threshold = 0.85
         self.use_physics_state_in_fast = False
 
         self.model_dropout = 0.1
@@ -123,6 +130,10 @@ class HyperParameters:
             'use_slow_state_branch': self.use_slow_state_branch,
             'slow_state_dim': self.slow_state_dim,
             'use_physics_state_in_fast': self.use_physics_state_in_fast,
+            'use_residual_head': self.use_residual_head,
+            'residual_head_hidden': self.residual_head_hidden,
+            'residual_energy_index': self.residual_energy_index,
+            'residual_gate_threshold': self.residual_gate_threshold,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
@@ -192,6 +203,10 @@ class HyperParameters:
                 'use_slow_state_branch',
                 'slow_state_dim',
                 'use_physics_state_in_fast',
+                'use_residual_head',
+                'residual_head_hidden',
+                'residual_energy_index',
+                'residual_gate_threshold',
                 'model_dropout',
                 'model_activation',
             ]),

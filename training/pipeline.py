@@ -349,6 +349,10 @@ def main():
         use_slow_state_branch=hp.use_slow_state_branch,
         slow_state_dim=hp.slow_state_dim,
         use_physics_state_in_fast=hp.use_physics_state_in_fast,
+        use_residual_head=getattr(hp, 'use_residual_head', False),
+        residual_head_hidden=getattr(hp, 'residual_head_hidden', 64),
+        residual_energy_index=getattr(hp, 'residual_energy_index', 6),
+        residual_gate_threshold=getattr(hp, 'residual_gate_threshold', 0.85),
         dropout=hp.model_dropout,
         activation=hp.model_activation,
     ).to(device)
