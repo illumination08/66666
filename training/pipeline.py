@@ -327,6 +327,8 @@ def main():
         use_slow_state_branch=hp.use_slow_state_branch,
         slow_state_dim=hp.slow_state_dim,
         use_physics_state_in_fast=hp.use_physics_state_in_fast,
+        use_drift_channel=getattr(hp, 'use_drift_channel', False),
+        drift_hidden=getattr(hp, 'drift_hidden', 64),
         dropout=hp.model_dropout,
         activation=hp.model_activation,
     ).to(device)
@@ -342,6 +344,8 @@ def main():
         freq_loss_type=hp.freq_loss_type,
         freq_spectrum_type=hp.freq_spectrum_type,
         lambda_slow_state_norm=hp.loss_slow_state_norm_weight,
+        lambda_tail_dc=getattr(hp, 'loss_tail_dc_weight', 0.0),
+        tail_dc_fraction=getattr(hp, 'tail_dc_fraction', 0.25),
     )
 
     optimizer = torch.optim.Adam(model.parameters(), lr=hp.learning_rate)
@@ -357,6 +361,7 @@ def main():
         model=model,
         loss_fn=loss_fn,
         device=device,
+        grad_clip_norm=getattr(hp, 'grad_clip_norm', 0.0),
     )
     history = {
         'train_loss': [],
@@ -364,6 +369,7 @@ def main():
         'loss_inter_u': [],
         'loss_freq_inter_u': [],
         'loss_slow_state_norm': [],
+        'loss_tail_dc': [],
         'floor_loss_mean': [],
         'epoch_time': [],
         'val_select_score': [],
@@ -407,6 +413,7 @@ def main():
         history['loss_inter_u'].append(train_losses['loss_inter_u'])
         history['loss_freq_inter_u'].append(train_losses.get('loss_freq_inter_u', 0.0))
         history['loss_slow_state_norm'].append(train_losses.get('loss_slow_state_norm', 0.0))
+        history['loss_tail_dc'].append(train_losses.get('loss_tail_dc', 0.0))
         history['floor_loss_mean'].append(train_losses.get('floor_loss_mean', 0.0))
         history['val_select_score'].append(val_selection_score['score'])
         history['val_main_score'].append(val_selection_score['main_overall_score'])

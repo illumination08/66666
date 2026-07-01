@@ -40,6 +40,7 @@ class MSPhyLSTMTrainer:
         model: MSPhyLSTM,
         loss_fn: DisplacementLoss,
         device: Optional[str] = None,
+        grad_clip_norm: float = 0.0,
     ):
         if device is None:
             device = resolve_device()
@@ -47,6 +48,7 @@ class MSPhyLSTMTrainer:
         self.loss_fn = loss_fn.to(device)
         self.device = device
         self.non_blocking = device.startswith('cuda')
+        self.grad_clip_norm = float(grad_clip_norm)
         self.grad_module_map = self._build_grad_module_map()
 
     def _build_grad_module_map(self) -> Dict[str, list[torch.nn.Module]]:
@@ -59,6 +61,8 @@ class MSPhyLSTMTrainer:
             ('grad_response_lstm', [getattr(self.model, 'response_lstm', None)]),
             ('grad_slow_state_branch', [getattr(self.model, 'slow_state_branch', None)]),
             ('grad_response_head', [getattr(self.model, 'response_head', None)]),
+            ('grad_drift_rate_head', [getattr(self.model, 'drift_rate_head', None)]),
+            ('grad_drift_gate_head', [getattr(self.model, 'drift_gate_head', None)]),
         ]:
             valid_modules = [module for module in modules if module is not None]
             if valid_modules:
@@ -95,6 +99,7 @@ class MSPhyLSTMTrainer:
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
             'loss_slow_state_norm': 0.0,
+            'loss_tail_dc': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
         }
@@ -123,6 +128,8 @@ class MSPhyLSTMTrainer:
             )
 
             loss.backward()
+            if self.grad_clip_norm > 0.0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
             grad_stats = self._collect_grad_norms()
             optimizer.step()
 
@@ -144,6 +151,7 @@ class MSPhyLSTMTrainer:
             'loss_inter_u': 0.0,
             'loss_freq_inter_u': 0.0,
             'loss_slow_state_norm': 0.0,
+            'loss_tail_dc': 0.0,
             'floor_loss_mean': 0.0,
             'total_loss': 0.0,
         }

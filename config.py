@@ -46,6 +46,10 @@ class HyperParameters:
         self.use_slow_state_branch = True
         self.slow_state_dim = 16
         self.use_physics_state_in_fast = False
+        # Plastic-drift channel: a gated running integral that can hold a signed
+        # permanent offset after shaking stops (residual displacement).
+        self.use_drift_channel = True
+        self.drift_hidden = 64
 
         self.model_dropout = 0.1
         self.model_activation = 'gelu'
@@ -63,11 +67,15 @@ class HyperParameters:
         self.freq_spectrum_type = 'complex'
         self.loss_slow_state_norm_weight = 0.001
         self.hard_cluster_loss_weight = 1.2
+        # Tail DC (residual permanent offset) loss on the final tail window.
+        self.loss_tail_dc_weight = 5.0
+        self.tail_dc_fraction = 0.25
 
         # Optimizer and scheduler.
         self.learning_rate = 1e-3
         self.scheduler_factor = 0.5
         self.scheduler_patience = 30
+        self.grad_clip_norm = 5.0
 
         # Training loop and evaluation diagnostics.
         self.num_epochs = 600
@@ -111,6 +119,8 @@ class HyperParameters:
             'use_slow_state_branch': self.use_slow_state_branch,
             'slow_state_dim': self.slow_state_dim,
             'use_physics_state_in_fast': self.use_physics_state_in_fast,
+            'use_drift_channel': self.use_drift_channel,
+            'drift_hidden': self.drift_hidden,
             'model_dropout': self.model_dropout,
             'model_activation': self.model_activation,
             'train_batch_size': self.train_batch_size,
@@ -123,9 +133,12 @@ class HyperParameters:
             'freq_spectrum_type': self.freq_spectrum_type,
             'loss_slow_state_norm_weight': self.loss_slow_state_norm_weight,
             'hard_cluster_loss_weight': self.hard_cluster_loss_weight,
+            'loss_tail_dc_weight': self.loss_tail_dc_weight,
+            'tail_dc_fraction': self.tail_dc_fraction,
             'learning_rate': self.learning_rate,
             'scheduler_factor': self.scheduler_factor,
             'scheduler_patience': self.scheduler_patience,
+            'grad_clip_norm': self.grad_clip_norm,
             'num_epochs': self.num_epochs,
             'random_seed': self.random_seed,
             'log_interval_epochs': self.log_interval_epochs,
@@ -176,6 +189,8 @@ class HyperParameters:
                 'use_slow_state_branch',
                 'slow_state_dim',
                 'use_physics_state_in_fast',
+                'use_drift_channel',
+                'drift_hidden',
                 'model_dropout',
                 'model_activation',
             ]),
@@ -192,8 +207,10 @@ class HyperParameters:
                 'freq_spectrum_type',
                 'loss_slow_state_norm_weight',
                 'hard_cluster_loss_weight',
+                'loss_tail_dc_weight',
+                'tail_dc_fraction',
             ]),
-            ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience']),
+            ('Optimizer', ['learning_rate', 'scheduler_factor', 'scheduler_patience', 'grad_clip_norm']),
             ('Training', [
                 'num_epochs',
                 'random_seed',

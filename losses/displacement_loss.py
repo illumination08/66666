@@ -22,12 +22,16 @@ class DisplacementLoss(nn.Module):
         freq_loss_type: str = 'MAE',
         freq_spectrum_type: str = 'complex',
         lambda_slow_state_norm: float = 0.0,
+        lambda_tail_dc: float = 0.0,
+        tail_dc_fraction: float = 0.25,
     ) -> None:
         super().__init__()
         self.lambda_inter_u = float(lambda_inter_u)
         self.use_freq_loss = bool(use_freq_loss)
         self.lambda_freq_inter_u = float(lambda_freq_inter_u)
         self.lambda_slow_state_norm = float(lambda_slow_state_norm)
+        self.lambda_tail_dc = float(lambda_tail_dc)
+        self.tail_dc_fraction = float(tail_dc_fraction)
 
         if self.use_freq_loss:
             self.freq_loss_fn = FrequencyDomainLoss(
@@ -97,11 +101,33 @@ class DisplacementLoss(nn.Module):
             'freq_u': torch.stack(freq_u_losses, dim=0),
         }
 
+    def _compute_tail_dc_loss(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        targets: Dict[str, torch.Tensor],
+        sample_weight: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Penalize the mean (DC) mismatch over the final tail window per floor."""
+
+        pred_u = outputs['inter_u']
+        if self.lambda_tail_dc <= 0.0:
+            return pred_u.new_tensor(0.0)
+        true_u = targets['inter_u']
+        seq_len = pred_u.shape[1]
+        start = int(round(seq_len * (1.0 - self.tail_dc_fraction)))
+        start = min(max(start, 0), seq_len - 1)
+        weights = self._prepare_sample_weight(sample_weight, pred_u)
+        pred_tail_mean = pred_u[:, start:, :].mean(dim=1)
+        true_tail_mean = true_u[:, start:, :].mean(dim=1)
+        per_sample = ((pred_tail_mean - true_tail_mean) ** 2).mean(dim=1)
+        return self._weighted_mean(per_sample, weights)
+
     def _build_log_dict(
         self,
         floor_losses: torch.Tensor,
         component_losses: Dict[str, torch.Tensor],
         regularization_losses: Dict[str, torch.Tensor],
+        tail_dc_loss: torch.Tensor,
         total_loss: torch.Tensor,
     ) -> Dict[str, float]:
         """Convert tensor losses into flat scalar logs."""
@@ -110,6 +136,7 @@ class DisplacementLoss(nn.Module):
             'loss_inter_u': component_losses['data_u'].mean().item(),
             'loss_freq_inter_u': component_losses['freq_u'].mean().item(),
             'loss_slow_state_norm': regularization_losses['slow_state_norm'].item(),
+            'loss_tail_dc': tail_dc_loss.item(),
             'floor_loss_mean': floor_losses.mean().item(),
             'total_loss': total_loss.item(),
         }
@@ -150,13 +177,16 @@ class DisplacementLoss(nn.Module):
             self.lambda_freq_inter_u * component_losses['freq_u']
         )
         regularization_losses = self._compute_regularization_losses(outputs, sample_weight=sample_weight)
+        tail_dc_loss = self._compute_tail_dc_loss(outputs, targets, sample_weight=sample_weight)
         total_loss = (
             floor_losses.mean() +
-            self.lambda_slow_state_norm * regularization_losses['slow_state_norm']
+            self.lambda_slow_state_norm * regularization_losses['slow_state_norm'] +
+            self.lambda_tail_dc * tail_dc_loss
         )
         return total_loss, self._build_log_dict(
             floor_losses=floor_losses,
             component_losses=component_losses,
             regularization_losses=regularization_losses,
+            tail_dc_loss=tail_dc_loss,
             total_loss=total_loss,
         )

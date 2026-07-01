@@ -234,6 +234,8 @@ class MSPhyLSTM(nn.Module):
         use_slow_state_branch: bool = False,
         slow_state_dim: int = 16,
         use_physics_state_in_fast: bool = False,
+        use_drift_channel: bool = False,
+        drift_hidden: int = 64,
         dropout: float = 0.1,
         activation: str = 'gelu',
     ) -> None:
@@ -310,6 +312,27 @@ class MSPhyLSTM(nn.Module):
             activation=activation,
         )
 
+        self.use_drift_channel = bool(use_drift_channel)
+        if self.use_drift_channel:
+            self.drift_rate_head = nn.Sequential(
+                nn.LayerNorm(response_input_dim),
+                nn.Linear(response_input_dim, int(drift_hidden)),
+                get_activation_fn(activation),
+                nn.Linear(int(drift_hidden), self.n_floors),
+            )
+            self.drift_gate_head = nn.Sequential(
+                nn.LayerNorm(response_input_dim),
+                nn.Linear(response_input_dim, int(drift_hidden)),
+                get_activation_fn(activation),
+                nn.Linear(int(drift_hidden), self.n_floors),
+            )
+            # Zero-init the rate output so drift == 0 at init -> exact baseline start.
+            nn.init.zeros_(self.drift_rate_head[-1].weight)
+            nn.init.zeros_(self.drift_rate_head[-1].bias)
+        else:
+            self.drift_rate_head = None
+            self.drift_gate_head = None
+
     def _build_phys_feature(self, event_feature: Tensor, physics_state: Tensor | None) -> Tensor | None:
         """Project physics-state features for the slow branch and optional old fast input."""
 
@@ -377,7 +400,19 @@ class MSPhyLSTM(nn.Module):
         lstm_input = self._build_lstm_input(event_feature, phys_feature)
         h_fast = self._run_response_lstm(lstm_input)
         decoder_input, slow_state = self._build_decoder_input(h_fast, phys_feature)
-        inter_u = self.response_head(decoder_input)
+        oscillation = self.response_head(decoder_input)
+
+        drift = drift_rate = drift_gate = None
+        if self.use_drift_channel:
+            # Plastic-drift channel: a gated, running integral (pole=1) that can
+            # hold a signed permanent offset after shaking stops. Zero-init makes
+            # it start as an exact no-op on top of the oscillation head.
+            drift_rate = self.drift_rate_head(decoder_input)
+            drift_gate = torch.sigmoid(self.drift_gate_head(decoder_input))
+            drift = torch.cumsum(drift_gate * drift_rate, dim=1)
+            inter_u = oscillation + drift
+        else:
+            inter_u = oscillation
 
         outputs = {
             'inter_u': inter_u,
@@ -391,6 +426,13 @@ class MSPhyLSTM(nn.Module):
                 'lstm_output': h_fast,
                 'decoder_input': decoder_input,
             })
+            if drift is not None:
+                outputs.update({
+                    'oscillation': oscillation,
+                    'drift': drift,
+                    'drift_rate': drift_rate,
+                    'drift_gate': drift_gate,
+                })
             if phys_feature is not None:
                 outputs['phys_feature'] = phys_feature
         return outputs
