@@ -18,7 +18,8 @@ class HyperParameters:
         self.cluster_assignment_path = 'data1/clustered_split_assignments.csv'
         # Optional override of the train/val/test split (zero-based .npz). When set
         # and the file exists, replaces the trainInd/valInd/testInd from the .mat.
-        self.split_override_path = 'data1/balanced_split.npz'
+        # None -> use the baseline split (trainInd/valInd/testInd from the .mat).
+        self.split_override_path = None
         self.anomaly_global_indices = (215, 284)
         self.hard_cluster_ids = (4, 5)
         self.hardest_k = 10
